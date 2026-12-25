@@ -1,108 +1,88 @@
 # AdvancedPathfinding
 
-A custom multi-layer 3D pathfinding engine for Roblox Luau built from scratch (zero `PathfindingService`, `--!strict` + `--!native` hot paths, zero deprecated APIs).
+Custom 3D pathfinding engine for Roblox Luau built from scratch (**zero `PathfindingService`**, **zero deprecated Roblox APIs**), featuring **Space-Time A\***, a predictive **Boss PvP `ThreatMap`**, lock-on strafing (`SetFaceTarget`), and a full interactive Boss PvP testbed.
 
-## Features
+## Universal Whole-Map Streaming & `FollowCharacter` Loadstring
 
-- **Multi-layer `NavGraph`** — vertical raycast sampling across bridges, overpasses, and sky towers; slope & wedge-aware headroom validation; midpoint-first floor continuity checks; multi-source BFS clearance field; `NavCost` attributes, `CollectionService` tags, material costs, and dynamic `CostModifierVolume`s.
-- **Physics-accurate ballistic Jump & Drop edges** — edge-lip probing, parabolic trajectory metadata (`LaunchPosition`, `LandingPosition`, `ApexY`, `FlightTime`, `LaunchVelocity`), ascending `k = 1` step-ups, diagonal & staggered island hops, hurdle-over jumps, and one-way ledge drops.
-- **Off-Mesh Links** — directional or bidirectional portal/ladder/teleport links that automatically re-attach across chunk rebakes.
-- **Incremental chunk rebaking** — `MarkDirtyBounds` + surgical border-only `UpdateDirtyChunks` with `Version` tracking and `OnChunksUpdated` signals.
-- **Two-level HPA\* (`HierarchicalGraph` + `HPASolver`)** — connected-component chunk clustering, border portal compression, single-source multi-target Dijkstra, and true incremental dirty cluster invalidation.
-- **Multiple solvers** — `AStar`, `WeightedAStar`, `BidirectionalAStar` (directed-edge safe over `IncomingEdges`), `ThetaStar` (any-angle zero-raycast Bresenham LOS relaxation), `HPASolver`, and `FlowField` (reverse-edge Dijkstra crowd steering).
-- **Post-processing** — `PathSmoother` with LOS string-pulling and optional clamped Catmull-Rom corner smoothing while strictly preserving `Jump`, `Drop`, and `Link` transitions.
-- **Movement & crowd stack** — `LocalAvoidance` (RVO-inspired scalar TTC steering via `SpatialHash`), `PathScheduler` (priority queue with per-frame ms budget), `PathAgent` (`Approach → Airborne → Land` state machine, `MissedJump`/`MissedDrop` recovery, dynamic replanning, stuck detection, signals).
-- **Zero-physics `DebugVisualizer`** — `HandleAdornments` for nav nodes, 6-segment parabolic Jump arcs, Drop ledges, HPA portals, active paths, and flow fields.
-- **Interactive Studio Showcase** — `PathfindingArena` (maze, multi-layer bridge, hazard zone, dynamic door, classic jump/drop, 5-stage Sky Obby), 10-stage `MegaObby` tower (`Y = 0 → 50 → 0`), floating `Simulate` / `Debug` / `Door` / `View Obby` / `Mega Obby` HUD, and 38 unit tests.
+No fixed `BoundsMin`/`BoundsMax` needed—`NavGraph` can stream chunks on demand anywhere across the map with LRU caching (`MaxCachedChunks`) and seamless multi-horizon pursuit (`StreamHorizon`, automatic detour widening around obstacles/U-walls):
 
-## Architecture
+```lua
+-- One-line loadstring (private repo URL or local readfile):
+local Follow = loadstring(game:HttpGet("https://raw.githubusercontent.com/cmo529/AdvancedPathfinding/main/dist/FollowCharacter.luau"))()
+-- Or from local executor workspace:
+-- local Follow = loadstring(readfile("dist/FollowCharacter.luau"))()
 
-```text
-src/
-├── ReplicatedStorage/AdvancedPathfinding/
-│   ├── init.luau                 # Public facade API
-│   ├── Types.luau                # Shared strict Luau types & enums
-│   ├── Signal.luau               # Re-entrant-safe pure Luau signal
-│   ├── DataStructures/
-│   │   ├── BinaryHeap.luau       # Indexed min-heap (O(log n) DecreaseKey)
-│   │   └── SpatialHash.luau      # 3D nested integer-bucket spatial hash
-│   ├── Core/
-│   │   ├── NavGraph.luau         # Multi-layer baking, edges, links, dirty chunks
-│   │   └── HierarchicalGraph.luau# HPA* clusters, portals, incremental updates
-│   ├── Solvers/
-│   │   ├── AStar.luau            # A*, WeightedA*, BidirectionalA*, Theta*
-│   │   ├── HPASolver.luau        # Hierarchical portal search + stitching
-│   │   └── FlowField.luau        # Reverse-edge Dijkstra crowd field
-│   ├── PostProcess/
-│   │   └── PathSmoother.luau     # String-pulling & Catmull-Rom corners
-│   ├── Movement/
-│   │   ├── LocalAvoidance.luau   # Scalar RVO/TTC steering
-│   │   ├── PathScheduler.luau    # Budgeted priority async scheduler
-│   │   └── PathAgent.luau        # Autonomous rig/mover controller
-│   └── Debug/
-│       └── DebugVisualizer.luau  # HandleAdornment overlays
-├── ServerScriptService/
-│   ├── PathfindingDemo.server.luau
-│   ├── UnitTestRunner.server.luau
-│   └── UnitTestRunner.meta.json  # Disabled = true by default
-├── StarterGui/PathfindingSimUI/
-│   ├── init.meta.json
-│   └── SimController.client.luau
-└── ServerStorage/UnitTest/
-    ├── RunUnitTest.luau
-    └── Cases/                    # 7 test suites (38 tests)
-scripts/
-├── BuildPathfindingArena.luau    # Studio Command Bar builder for PathfindingArena
-└── BuildMegaObby.luau            # Studio Command Bar builder for MegaObby
+-- Pursue any player (exact or partial Name/DisplayName), Player, Model, BasePart, or Vector3
+local handle = Follow("TargetPlayerName", {
+	StopDistance = 4.5,
+	FaceTarget = false,
+	ShowPath = true,
+	HorizonDistance = 128,
+	CorridorWidth = 32,
+	-- Follower = customRigModel, -- optional; defaults to LocalPlayer.Character
+})
+
+handle.SetTarget("AnotherPlayer")
+handle.SetFaceTarget(true)
+handle.Pause()
+handle.Resume()
+handle.Destroy()
+Follow.StopAll()
 ```
 
-## Quick Start
+Re-running the `loadstring` automatically cleans up previous active handles (`_G.__AP_FollowHandles`), and players' characters are ignored dynamically on join/respawn. Rebuild `dist/FollowCharacter.luau` anytime with:
 
-```luau
-local AP = require(game.ReplicatedStorage.AdvancedPathfinding)
-
-local graph = AP.CreateNavGraph({
-	BoundsMin = Vector3.new(-66, -2, -144),
-	BoundsMax = Vector3.new(66, 32, -14),
-	CellSize = 4,
-	MaxJumpDistance = 14,
-	MaxJumpHeight = 7.0,
-	MaxDropHeight = 22,
-})
-graph:Bake()
-
-local result = AP.FindPath(graph, startPos, goalPos, {
-	Algorithm = "ThetaStar", -- "AStar" | "WeightedAStar" | "BidirectionalAStar" | "ThetaStar" | "HPA"
-	SmoothPath = true,
-	SmoothCorners = true,
-})
+```bash
+python scripts/BuildFollowBundle.py
 ```
 
-## Syncing with Rojo & Building the Test Courses
+## Core Engine (`src/ReplicatedStorage/AdvancedPathfinding`)
 
-1. Sync scripts into Roblox Studio with Rojo using `default.project.json`:
-   ```bash
-   rojo serve default.project.json
-   ```
-2. Run `scripts/BuildPathfindingArena.luau` and `scripts/BuildMegaObby.luau` in the Roblox Studio Command Bar (in Edit mode) to generate the 3D test courses.
-3. Press **Play**, click **Simulate**, and click **View Obby** or **Mega Obby** to watch all 11 live bots run the courses.
-4. To run the 38 unit tests in Play mode, run in Server Command Bar (or enable `ServerScriptService.UnitTestRunner`):
-   ```luau
-   require(game.ServerStorage.UnitTest.RunUnitTest)(nil, 15)
-   ```
+- **Data Structures (`--!native`):** `BinaryHeap` (indexed `O(log n)` min-heap), `SpatialHash` (3D integer-bucket spatial hash).
+- **Navigation (`Core/`):**
+  - `NavGraph`: Multi-layer vertical raycasting, `WedgePart`-safe headroom, ballistic jump arcs with horizontal lip checks + takeoff overlap validation (no pillar/flat-floor bogus jumps), one-way drops, `OffMeshLink`s, clearance BFS, dirty-chunk incremental rebuilds, and zero-raycast Bresenham `HasWalkLineOfSight`.
+  - `HierarchicalGraph`: Connected-component clustering, portal compression, incremental cluster updates.
+- **Solvers (`Solvers/`):**
+  - **Space-Time `AStar` / `WeightedAStar` / `BidirectionalAStar` / `ThetaStar`:** Tracks physical path distance (`DistA`) to pass predicted `arrivalTime` into `DynamicCostFn(node, edge, arrivalTime)` so agents can route through expiring hazards and avoid delayed combos landing on arrival.
+  - `HPASolver`, `FlowField`.
+- **Post-Processing & Movement (`PostProcess/`, `Movement/`):**
+  - `PathSmoother`: LOS string-pulling + optional clamped Catmull-Rom corner smoothing (preserves `Jump`/`Drop`/`Link` and skips smoothing when `DynamicCostFn` is active).
+  - `ThreatMap`: Supports `Circle`, rotated `Box` (OBB), hollow `Ring`, `SweepingBeam` (rotating laser), `Nova` (pillar line-of-sight shadow safe cones), persistent `LavaPool`s, `Velocity` / `AngularSpeed` / `ExpandSpeed`, `SpatialHash` local candidate pruning, temporal imminent-vs-delayed priority, and sub-cell `RefineSafePosition`.
+  - `PathAgent`: Humanoid/custom `MoverAdapter` controller with ballistic `Jump`/`Drop` transitions and `AlignOrientation` lock-on facing (`SetFaceTarget`).
+  - `LocalAvoidance` (scalar RVO/TTC) & `PathScheduler` (priority-queued frame-budgeted async planner).
 
-## Verified Benchmarks (`MegaObby`: 1,874 nodes, 15,707 edges, 33 clusters)
+## Boss PvP Simulation (`src/ServerScriptService/BossSimulation.server.luau`)
 
-| Metric | Before Opt | After Opt | Speedup |
-| :--- | ---: | ---: | ---: |
-| `Theta*` per query | `757.00 ms` | **`20.78 ms`** | **36.4x** |
-| `PathSmoother` | `0.50 ms` | **`0.031 ms`** | **16.0x** |
-| `MegaObby` demo startup bake | `853.20 ms` | **`102.30 ms`** | **8.3x** |
-| `NavGraph` dirty chunk (1 door) | `117.95 ms` | **`21.08 ms`** | **5.6x** |
-| `HPA` full rebuild | `165.48 ms` | **`35.58 ms`** | **4.7x** |
-| `HPA` dirty cluster update | `152.55 ms` | **`35.77 ms`** | **4.3x** |
-| `NavGraph` sync bake | `216.36 ms` | **`77.72 ms`** | **2.8x** |
-| `HPA*` per query | `1.45 ms` | **`0.63 ms`** | **2.3x** |
-| `A*` per query | `3.20 ms` | **`2.87 ms`** | **1.12x** |
-| `LocalAvoidance` (30 agents) | `0.047 ms` | **`0.044 ms`** | **1.08x** |
-| Full 38-test suite | `2.878 s` | **`1.223 s`** | **2.35x** |
+- **Arena:** `144×144` `Workspace.BossArena` (rebuild with `scripts/BuildBossArena.luau`), `H = 36` impassable perimeter walls, 4 `H = 28` impassable cover pillars, 2 elevated escape ledges, elevated spectator balcony.
+- **4 Difficulties:** `Normal`, `Hard` *(default)*, `Nightmare`, `Apex`.
+- **Evader AI:** Pure standard Roblox **`WalkSpeed = 16`** (**zero dashes**), locked facing onto the Boss, Space-Time A\* + `RefineSafePosition` + threat-aware straight-line shortcutting, strict `1.2`-stud capsule hitbox (`hit` when `margin < 1.2`).
+- **8 Boss Skills + Combos:** `CleaveSwing`, `MeteorBarrage` (+ persistent `LavaPool`s), `CrossBeam`, `RingShockwave`, `SweepingBeam`, `TitanCharge` (chains `CleaveSwing` on `Hard+`), `StarburstVolley`, `SolarNova` (hide behind pillar shadows), plus concurrent `ComboMeteor` overlaps.
+- **Interactive Modes (`src/StarterGui/PathfindingSimUI/SimController.client.luau`):**
+  - **Play as the Boss** (`👑 Play Boss`, keys `1–8` to cast skills yourself against the AI).
+  - **Automated Multi-Tier Endurance Stress Test** (`🧪 Stress Test` across `Hard → Nightmare → Apex` with `p50/p95/p99` replan latency).
+  - **Copyable Markdown Bug Report** (`📋 Report`) with per-skill stats, worst margin, facing error, and incident diagnostics.
+
+## Verified Results
+
+- **Unit Tests (`src/ServerStorage/UnitTest`):** **`44/44` passed, `0` failed** (`0.437s`, bake `42.9 ms`, `1,221` nodes, `9,314` edges).
+- **Pure `WalkSpeed = 16` (No Dash) Benchmarks:**
+  - Classic center-point hitbox (6 skills + `ComboMeteor`, 42s/tier): **`Hard` `23/23` (`100%`, `0` hits)**, **`Nightmare` `34/34` (`100%`, `0` hits)**, **`Apex` `38/38` (`100%`, `0` hits)** — **`95/95` dodged (`100.0%`)**, avg facing error `3.7°–3.8°`.
+  - 75s Multi-Tier Stress Test (strict `1.2`-stud capsule hitbox, all 8 skills including `SolarNova` + `SweepingBeam` + `LavaPool` + chains): **`42/44` dodged (`95.5%`)**, **`Nightmare` `16/16` (`100%`)**, `SolarNova` & `SweepingBeam` `100%` dodged, avg replan `0.75–0.97 ms`, avg facing error `2.7°–3.6°`.
+
+## Client Character Follow
+
+`scripts/FollowCharacter.luau` is a client-side Obsidian Atelier panel for selecting a living Humanoid character and following it with the local character's `PathAgent`. The dropdown updates as characters spawn, leave, die, or regain health. In Studio, run it as a `LocalScript` and add the AdvancedPathfinding and Obsidian Atelier bundles as ModuleScripts in `ReplicatedStorage`.
+
+The graph uses the simulation's known `Workspace.BossArena` bounds when present. Without that arena it uses the engine's default bounds (`-64..64` X/Z, `-10..40` Y); edit the bounds in `FollowCharacter.luau` for another map.
+
+## Single-Script Bundle
+
+Build a self-contained AdvancedPathfinding chunk with Node.js:
+
+```powershell
+node scripts/build-bundle.mjs
+```
+
+This writes `dist/AdvancedPathfinding.lua` and regenerates `scripts/FollowCharacter.luau` from `scripts/FollowCharacter.template.luau`. The generated controller embeds the complete engine bundle and loads it with `loadstring`, so it does not need the AdvancedPathfinding ModuleScript or a published copy of the `dist` file. It then loads Obsidian Atelier's public bundle and initializes the graph, agent, and GUI.
+
+Run the generated `scripts/FollowCharacter.luau` as the single client-side script. Its executor mode still needs HTTP access for Obsidian Atelier and `loadstring`; for Studio, copy the generated file into a `LocalScript` and add both library ModuleScripts to `ReplicatedStorage`.

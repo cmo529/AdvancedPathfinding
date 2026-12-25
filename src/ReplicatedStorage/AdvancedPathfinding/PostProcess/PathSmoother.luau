@@ -140,6 +140,10 @@ function PathSmoother.Smooth(
 		return table.clone(rawWaypoints)
 	end
 	local opts: QueryOptions = options or {}
+	if opts.DynamicCostFn ~= nil then
+		-- Preserve every threat-aware node when a DynamicCostFn is active so smoothing never cuts through AOEs!
+		return table.clone(rawWaypoints)
+	end
 	local out: { Waypoint } = {}
 	local runStart = 1
 

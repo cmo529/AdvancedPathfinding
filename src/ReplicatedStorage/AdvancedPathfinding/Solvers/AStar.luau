@@ -36,6 +36,7 @@ export type SearchContext = {
 	SeenB: { [number]: number },
 	GScoreA: { [number]: number },
 	GScoreB: { [number]: number },
+	DistA: { [number]: number },
 	ParentA: { [number]: number? },
 	ParentB: { [number]: number? },
 	ParentEdgeA: { [number]: NavEdge? },
@@ -53,6 +54,7 @@ function AStar.CreateContext(): SearchContext
 		SeenB = {},
 		GScoreA = {},
 		GScoreB = {},
+		DistA = {},
 		ParentA = {},
 		ParentB = {},
 		ParentEdgeA = {},
@@ -78,7 +80,9 @@ local function computeEdgeCost(
 	fromNode: NavNode,
 	toNode: NavNode,
 	profile: AgentProfile?,
-	excludeTags: { [string]: boolean }?
+	excludeTags: { [string]: boolean }?,
+	dynamicCostFn: ((node: NavNode, edge: NavEdge, arrivalTime: number?) -> number?)?,
+	arrivalTime: number?
 ): number?
 	local act = edge.Action
 	if profile then
@@ -136,6 +140,14 @@ local function computeEdgeCost(
 				cost += tightness * edge.Distance * profile.WallClearanceWeight
 			end
 		end
+	end
+
+	if dynamicCostFn then
+		local extra = dynamicCostFn(toNode, edge, arrivalTime)
+		if extra == nil then
+			return nil
+		end
+		cost += extra
 	end
 
 	return math.max(cost, 0.001)
@@ -227,6 +239,7 @@ local function runBidirectional(
 	local nodes = navGraph.Nodes
 	local profile = options.AgentProfile
 	local excludeTags = options.ExcludeTags
+	local dynamicCostFn = options.DynamicCostFn
 	local maxExpanded = options.MaxNodesExpanded or 20000
 	local weight = math.max(options.Weight or 1.0, 1.0)
 	local timeBudgetMs = options.TimeBudgetMs
@@ -334,7 +347,7 @@ local function runBidirectional(
 				end
 				local nbNode = nodes[nbId]
 				if nbNode then
-					local stepCost = computeEdgeCost(edge, curNode, nbNode, profile, excludeTags)
+					local stepCost = computeEdgeCost(edge, curNode, nbNode, profile, excludeTags, dynamicCostFn)
 					if stepCost then
 						local tentG = curG + stepCost
 						if seenA[nbId] ~= stamp or tentG < gA[nbId] then
@@ -382,7 +395,7 @@ local function runBidirectional(
 				end
 				local prevNode = nodes[prevId]
 				if prevNode then
-					local stepCost = computeEdgeCost(edge, prevNode, curNode, profile, excludeTags)
+					local stepCost = computeEdgeCost(edge, prevNode, curNode, profile, excludeTags, dynamicCostFn)
 					if stepCost then
 						local tentG = curG + stepCost
 						if seenB[prevId] ~= stamp or tentG < gB[prevId] then
@@ -487,6 +500,7 @@ function AStar.FindPath(
 	local ctx = context or sharedCtx
 	local profile = opts.AgentProfile
 	local excludeTags = opts.ExcludeTags
+	local dynamicCostFn = opts.DynamicCostFn
 
 	local startNode = resolveNode(navGraph, startPosOrNode, profile)
 	local goalNode = resolveNode(navGraph, goalPosOrNode, profile)
@@ -540,6 +554,7 @@ function AStar.FindPath(
 	local stamp = ctx.Stamp
 	local closed = ctx.ClosedA
 	local gScore = ctx.GScoreA
+	local distScore = ctx.DistA
 	local parent = ctx.ParentA
 	local parentEdge = ctx.ParentEdgeA
 	local heap = ctx.HeapA
@@ -552,9 +567,12 @@ function AStar.FindPath(
 	local goalPos = goalNode.Position
 	local gX, gY, gZ = goalPos.X, goalPos.Y, goalPos.Z
 	local startPos = startNode.Position
+	local moveSpeed = math.max(opts.MoveSpeed or navGraph.MoveSpeed or 16, 1)
+	local queryNow = os.clock()
 
 	seen[startId] = stamp
 	gScore[startId] = 0
+	distScore[startId] = 0
 	parent[startId] = nil
 	parentEdge[startId] = nil
 	local startH = heuristicScalar(startPos.X, startPos.Y, startPos.Z, gX, gY, gZ)
@@ -599,6 +617,7 @@ function AStar.FindPath(
 
 		local curNode = nodes[curId]
 		local curG = gScore[curId]
+		local curDist = distScore[curId] or 0
 		local curH = heuristic(curNode.Position, goalPos)
 		if curH < bestPartialH then
 			bestPartialH = curH
@@ -615,14 +634,17 @@ function AStar.FindPath(
 			end
 			local nbNode = nodes[nbId]
 			if nbNode then
-				local stepCost = computeEdgeCost(edge, curNode, nbNode, profile, excludeTags)
+				local nbDist = curDist + edge.Distance
+				local arrivalTime = queryNow + nbDist / moveSpeed
+				local stepCost = computeEdgeCost(edge, curNode, nbNode, profile, excludeTags, dynamicCostFn, arrivalTime)
 				if stepCost then
 					local tentG = curG + stepCost
 					local chosenParent = curId
 					local chosenEdge = edge
 
-					-- Theta* any-angle LOS parent relaxation: check optimistic cost bound BEFORE testing LOS!
+					-- Theta* any-angle LOS parent relaxation: skip when DynamicCostFn is active so shortcuts never slice through live threats!
 					if useTheta
+						and dynamicCostFn == nil
 						and curParentId ~= nil
 						and edge.Action == "Walk"
 						and curParentEdge ~= nil
@@ -651,6 +673,7 @@ function AStar.FindPath(
 					if seen[nbId] ~= stamp or tentG < gScore[nbId] then
 						seen[nbId] = stamp
 						gScore[nbId] = tentG
+						distScore[nbId] = nbDist
 						parent[nbId] = chosenParent
 						parentEdge[nbId] = chosenEdge
 						local f = tentG + heuristic(nbNode.Position, goalPos) * weight
@@ -709,3 +732,4 @@ function AStar.FindPath(
 end
 
 return AStar
+

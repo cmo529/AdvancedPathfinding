@@ -189,6 +189,9 @@ function NavGraph.new(config: NavGraphConfig?)
 		MoveSpeed = moveSpeed,
 		MaxJumpHorizSpeed = maxJumpHorizSpeed,
 		BakeYieldInterval = if cfg.BakeYieldInterval ~= nil then cfg.BakeYieldInterval else 150,
+		Streaming = cfg.Streaming == true,
+		MaxCachedChunks = cfg.MaxCachedChunks or 80,
+		StreamVerticalPadding = cfg.StreamVerticalPadding or 60,
 
 		RaycastParams = rayParams,
 		OverlapParams = overlapParams,
@@ -202,6 +205,8 @@ function NavGraph.new(config: NavGraphConfig?)
 		OffMeshLinks = {} :: { [string]: OffMeshLink },
 		CostVolumes = {} :: { [string]: CostModifierVolume },
 		_dirtyChunks = {} :: { [number]: boolean },
+		_bakedChunks = {} :: { [number]: number },
+		_streamStamp = 0,
 		_nextNodeId = 1,
 		_linkEdgeRefs = {} :: { [string]: { NavEdge } },
 		_isSynthetic = false,
@@ -524,10 +529,10 @@ function NavGraph:_hasHeadroom(pos: Vector3, surfacePart: Instance?): boolean
 	return true
 end
 
-function NavGraph:_sampleColumn(gx: number, gz: number)
+function NavGraph:_sampleColumn(gx: number, gz: number, overrideTopY: number?, overrideBottomY: number?)
 	local wx, wz = self:GridToWorldXZ(gx, gz)
-	local curY = self.BoundsMax.Y + 2
-	local minY = self.BoundsMin.Y
+	local curY = overrideTopY or (self.BoundsMax.Y + 2)
+	local minY = overrideBottomY or self.BoundsMin.Y
 	local lastY = math.huge
 	local maxLayers = self.MaxLayersPerColumn
 	local rayDir = Vector3.new(0, minY - curY - 1, 0)
@@ -672,7 +677,12 @@ function NavGraph:_findEdgeLip(fromPos: Vector3, toPos: Vector3): Vector3
 	local step = 1.0
 	local d = step
 	local downVec = Vector3.new(0, -3.0, 0)
+	local horizOrigin = Vector3.new(fromPos.X, fromPos.Y + 1.5, fromPos.Z)
 	while d <= maxProbe do
+		-- Stop immediately if a solid obstacle (pillar/wall) blocks the path to the lip
+		if workspace:Raycast(horizOrigin, Vector3.new(dirX * d, 0, dirZ * d), self.RaycastParams) ~= nil then
+			break
+		end
 		local hit = workspace:Raycast(Vector3.new(fromPos.X + dirX * d, fromPos.Y + 1.5, fromPos.Z + dirZ * d), downVec, self.RaycastParams)
 		if hit and math.abs(hit.Position.Y - fromPos.Y) <= self.StepHeight * 0.65 then
 			lastSolid = hit.Position
@@ -681,7 +691,7 @@ function NavGraph:_findEdgeLip(fromPos: Vector3, toPos: Vector3): Vector3
 		else
 			-- Single 0.5-stud refinement before drop-off
 			local midD = lastD + 0.5
-			if midD <= maxProbe then
+			if midD <= maxProbe and workspace:Raycast(horizOrigin, Vector3.new(dirX * midD, 0, dirZ * midD), self.RaycastParams) == nil then
 				local midHit = workspace:Raycast(Vector3.new(fromPos.X + dirX * midD, fromPos.Y + 1.5, fromPos.Z + dirZ * midD), downVec, self.RaycastParams)
 				if midHit and math.abs(midHit.Position.Y - fromPos.Y) <= self.StepHeight * 0.65 then
 					lastSolid = midHit.Position
@@ -697,7 +707,7 @@ function NavGraph:_findEdgeLip(fromPos: Vector3, toPos: Vector3): Vector3
 	return lastSolid
 end
 
-function NavGraph:_isJumpArcClear(meta: { [string]: any }): boolean
+function NavGraph:_isJumpArcClear(meta: { [string]: any }, fromPos: Vector3?): boolean
 	if self._isSynthetic then
 		return true
 	end
@@ -707,8 +717,33 @@ function NavGraph:_isJumpArcClear(meta: { [string]: any }): boolean
 	local g: number = meta.Gravity or self.Gravity
 
 	local bodyY = math.max(self.AgentHeight * 0.45, 2.0)
-	local prev = Vector3.new(launch.X, launch.Y + bodyY, launch.Z)
-	local samples = 4
+	local launchCenter = Vector3.new(launch.X, launch.Y + bodyY, launch.Z)
+
+	-- Ensure unobstructed horizontal path from source node to takeoff lip
+	if fromPos then
+		local fromCenter = Vector3.new(fromPos.X, fromPos.Y + bodyY, fromPos.Z)
+		local segToLip = launchCenter - fromCenter
+		if segToLip.Magnitude > 0.1 then
+			if workspace:Raycast(fromCenter, segToLip, self.RaycastParams) ~= nil then
+				return false
+			end
+		end
+	end
+
+	-- Reject takeoff positions embedded inside solid obstacles (catches missed backfaces)
+	local overlapHits = workspace:GetPartBoundsInBox(
+		CFrame.new(launchCenter),
+		Vector3.new(self.AgentRadius, 1.5, self.AgentRadius),
+		self.OverlapParams
+	)
+	for i = 1, #overlapHits do
+		if overlapHits[i].CanCollide then
+			return false
+		end
+	end
+
+	local prev = launchCenter
+	local samples = 6
 	for i = 1, samples do
 		local t = (i / samples) * tTotal
 		local cur = Vector3.new(
@@ -795,7 +830,7 @@ function NavGraph:_buildNodeEdges(node: NavNode)
 		if not meta then
 			return
 		end
-		if not self:_isJumpArcClear(meta) then
+		if not self:_isJumpArcClear(meta, node.Position) then
 			return
 		end
 		jumpTargetsAdded[target.Id] = true
@@ -931,6 +966,15 @@ function NavGraph:_buildNodeEdges(node: NavNode)
 					local cand = targetCol[i]
 					local dy = cand.Position.Y - node.Position.Y
 					if dy >= -self.StepHeight * 2 and dy <= self.MaxJumpHeight - 0.6 then
+						-- Skip knight-move jumps over continuous flat floor (only for real gaps/elevation jumps)
+						if math.abs(dy) <= self.StepHeight and not self._isSynthetic then
+							local midX = (node.Position.X + cand.Position.X) * 0.5
+							local midZ = (node.Position.Z + cand.Position.Z) * 0.5
+							local midHit = workspace:Raycast(Vector3.new(midX, node.Position.Y + 2.0, midZ), Vector3.new(0, -4.0, 0), self.RaycastParams)
+							if midHit and math.abs(midHit.Position.Y - node.Position.Y) <= self.StepHeight and self:_isTorsoClear(node.Position, cand.Position) then
+								continue
+							end
+						end
 						tryAddJump(cand)
 					end
 				end
@@ -1079,6 +1123,8 @@ function NavGraph:Bake(yieldOnBudget: boolean?): number
 	table.clear(self.Columns)
 	table.clear(self.Chunks)
 	table.clear(self._dirtyChunks)
+	table.clear(self._bakedChunks)
+	self._streamStamp = 0
 	table.clear(self._linkEdgeRefs)
 	self._nextNodeId = 1
 	self.NodeCount = 0
@@ -1280,6 +1326,295 @@ function NavGraph:UpdateDirtyChunks(yieldOnBudget: boolean?): number
 	return #dirtyList
 end
 
+function NavGraph:_evictStaleChunks(protectedSet: { [number]: boolean })
+	local maxCached = self.MaxCachedChunks
+	if maxCached <= 0 then
+		return
+	end
+	local count = 0
+	local candidates: { { Key: number, Stamp: number } } = {}
+	for ck, stamp in pairs(self._bakedChunks) do
+		count += 1
+		if not protectedSet[ck] then
+			table.insert(candidates, { Key = ck, Stamp = stamp })
+		end
+	end
+	if count <= maxCached then
+		return
+	end
+	table.sort(candidates, function(a, b)
+		return a.Stamp < b.Stamp
+	end)
+	local toEvict = count - maxCached
+	local evicted = 0
+	local toRemove: { number } = {}
+	for i = 1, #candidates do
+		if evicted >= toEvict then
+			break
+		end
+		local ck = candidates[i].Key
+		local chunk = self.Chunks[ck]
+		if chunk then
+			for id in pairs(chunk) do
+				table.insert(toRemove, id)
+			end
+		end
+		self._bakedChunks[ck] = nil
+		evicted += 1
+	end
+	for i = 1, #toRemove do
+		self:_removeNode(toRemove[i])
+	end
+end
+
+function NavGraph:_rebuildClearanceForChunks(chunkSet: { [number]: boolean })
+	local queue: { NavNode } = {}
+	local qHead = 1
+	local maxClear = self.CellSize * 8
+
+	for ck in pairs(chunkSet) do
+		local chunk = self.Chunks[ck]
+		if chunk then
+			for _, node in pairs(chunk) do
+				local walkCount = 0
+				for _, e in ipairs(node.Edges) do
+					if e.Action == "Walk" then
+						walkCount += 1
+					end
+				end
+				if walkCount < 8 then
+					node.Clearance = self.CellSize * 0.5
+					table.insert(queue, node)
+				else
+					node.Clearance = maxClear
+				end
+			end
+		end
+	end
+
+	while qHead <= #queue do
+		local cur = queue[qHead]
+		qHead += 1
+		local nextClear = cur.Clearance + self.CellSize
+		if nextClear >= maxClear then
+			continue
+		end
+		for _, e in ipairs(cur.Edges) do
+			if e.Action == "Walk" then
+				local nb = self.Nodes[e.To]
+				if nb and chunkSet[nb.ChunkKey] and nextClear < nb.Clearance then
+					nb.Clearance = nextClear
+					table.insert(queue, nb)
+				end
+			end
+		end
+	end
+end
+
+function NavGraph:EnsureChunksBaked(chunkList: { { number } }, topY: number, bottomY: number): number
+	self._streamStamp += 1
+	local stamp = self._streamStamp
+	local newChunks: { { number } } = {}
+	local newSet: { [number]: boolean } = {}
+	local protectedSet: { [number]: boolean } = {}
+
+	for i = 1, #chunkList do
+		local pair = chunkList[i]
+		local cx, cz = pair[1], pair[2]
+		local ck = pack2D(cx, cz)
+		protectedSet[ck] = true
+		if self._bakedChunks[ck] == nil then
+			self._bakedChunks[ck] = stamp
+			newSet[ck] = true
+			table.insert(newChunks, { cx, cz, ck })
+		else
+			self._bakedChunks[ck] = stamp
+		end
+	end
+
+	if #newChunks == 0 then
+		return 0
+	end
+
+	local chunkSize = self.ChunkSize
+	local newNodes: { NavNode } = {}
+	local minGX, maxGX = math.huge, -math.huge
+	local minGZ, maxGZ = math.huge, -math.huge
+
+	for i = 1, #newChunks do
+		local info = newChunks[i]
+		local cx, cz, ck = info[1], info[2], info[3]
+		local startGX = cx * chunkSize
+		local endGX = (cx + 1) * chunkSize - 1
+		local startGZ = cz * chunkSize
+		local endGZ = (cz + 1) * chunkSize - 1
+		if startGX < minGX then minGX = startGX end
+		if endGX > maxGX then maxGX = endGX end
+		if startGZ < minGZ then minGZ = startGZ end
+		if endGZ > maxGZ then maxGZ = endGZ end
+		for gx = startGX, endGX do
+			for gz = startGZ, endGZ do
+				self:_sampleColumn(gx, gz, topY, bottomY)
+			end
+		end
+		local chunk = self.Chunks[ck]
+		if chunk then
+			for _, node in pairs(chunk) do
+				table.insert(newNodes, node)
+			end
+		end
+	end
+
+	for i = 1, #newNodes do
+		self:_buildNodeEdges(newNodes[i])
+	end
+
+	-- Reconnect seam nodes in adjacent already-baked chunks
+	local seamMargin = math.max(2, math.ceil(self.MaxJumpDistance / self.CellSize))
+	local padMinGX = minGX - seamMargin
+	local padMaxGX = maxGX + seamMargin
+	local padMinGZ = minGZ - seamMargin
+	local padMaxGZ = maxGZ + seamMargin
+
+	local neighborSet: { [number]: boolean } = {}
+	local clearSet: { [number]: boolean } = {}
+	for i = 1, #newChunks do
+		local cx, cz, ck = newChunks[i][1], newChunks[i][2], newChunks[i][3]
+		clearSet[ck] = true
+		for dx = -1, 1 do
+			for dz = -1, 1 do
+				local nck = pack2D(cx + dx, cz + dz)
+				protectedSet[nck] = true
+				if not newSet[nck] and self.Chunks[nck] then
+					neighborSet[nck] = true
+					clearSet[nck] = true
+				end
+			end
+		end
+	end
+
+	for nck in pairs(neighborSet) do
+		local chunk = self.Chunks[nck]
+		if chunk then
+			for _, node in pairs(chunk) do
+				if node.GX >= padMinGX and node.GX <= padMaxGX and node.GZ >= padMinGZ and node.GZ <= padMaxGZ then
+					self:_buildNodeEdges(node)
+				end
+			end
+		end
+	end
+
+	self:_rebuildClearanceForChunks(clearSet)
+	self:_reattachAllLinks()
+	self:_evictStaleChunks(protectedSet)
+	self.Version += 1
+
+	local affected: { number } = {}
+	for ck in pairs(clearSet) do
+		table.insert(affected, ck)
+	end
+	self.OnChunksUpdated:Fire(affected)
+	return #newChunks
+end
+
+function NavGraph:EnsureRegionBaked(minPos: Vector3, maxPos: Vector3): number
+	local minGX, minGZ = self:WorldToGrid(minPos)
+	local maxGX, maxGZ = self:WorldToGrid(maxPos)
+	local minCX, minCZ = self:GridToChunk(minGX, minGZ)
+	local maxCX, maxCZ = self:GridToChunk(maxGX, maxGZ)
+	local list: { { number } } = {}
+	for cx = minCX, maxCX do
+		for cz = minCZ, maxCZ do
+			table.insert(list, { cx, cz })
+		end
+	end
+	local topY = math.max(minPos.Y, maxPos.Y) + self.StreamVerticalPadding
+	local botY = math.min(minPos.Y, maxPos.Y) - self.StreamVerticalPadding
+	return self:EnsureChunksBaked(list, topY, botY)
+end
+
+function NavGraph:EnsureCorridorBaked(
+	startPos: Vector3,
+	goalPos: Vector3,
+	halfWidth: number?,
+	maxHorizon: number?
+): (Vector3, number)
+	local horizon = maxHorizon or 128
+	local hw = halfWidth or 32
+	local dx = goalPos.X - startPos.X
+	local dz = goalPos.Z - startPos.Z
+	local flatDist = math.sqrt(dx * dx + dz * dz)
+
+	local effectiveGoal = goalPos
+	if flatDist > horizon then
+		local scale = horizon / flatDist
+		effectiveGoal = Vector3.new(
+			startPos.X + dx * scale,
+			startPos.Y + (goalPos.Y - startPos.Y) * scale,
+			startPos.Z + dz * scale
+		)
+	end
+
+	local chunkWorld = self.ChunkSize * self.CellSize
+	local stepLen = math.max(chunkWorld * 0.5, 12)
+	local segDx = effectiveGoal.X - startPos.X
+	local segDz = effectiveGoal.Z - startPos.Z
+	local segDist = math.sqrt(segDx * segDx + segDz * segDz)
+	local steps = math.max(1, math.ceil(segDist / stepLen))
+
+	local seen: { [number]: boolean } = {}
+	local chunkList: { { number } } = {}
+	for s = 0, steps do
+		local alpha = s / steps
+		local px = startPos.X + segDx * alpha
+		local pz = startPos.Z + segDz * alpha
+		local minGX, minGZ = self:WorldToGrid(Vector3.new(px - hw, 0, pz - hw))
+		local maxGX, maxGZ = self:WorldToGrid(Vector3.new(px + hw, 0, pz + hw))
+		local minCX, minCZ = self:GridToChunk(minGX, minGZ)
+		local maxCX, maxCZ = self:GridToChunk(maxGX, maxGZ)
+		for cx = minCX, maxCX do
+			for cz = minCZ, maxCZ do
+				local ck = pack2D(cx, cz)
+				if not seen[ck] then
+					seen[ck] = true
+					table.insert(chunkList, { cx, cz })
+				end
+			end
+		end
+	end
+
+	local topY = math.max(startPos.Y, effectiveGoal.Y) + self.StreamVerticalPadding
+	local botY = math.min(startPos.Y, effectiveGoal.Y) - self.StreamVerticalPadding
+	local newlyBaked = self:EnsureChunksBaked(chunkList, topY, botY)
+
+	-- Snap horizon goal to nearest walkable baked node (avoids InvalidEndpoints over gaps/buildings)
+	local nearest = self:GetNearestNode(effectiveGoal, math.max(hw, 24))
+	if nearest then
+		return nearest.Position, newlyBaked
+	end
+
+	local bestNode: NavNode? = nil
+	local bestDistSq = math.huge
+	for ck in pairs(seen) do
+		local chunk = self.Chunks[ck]
+		if chunk then
+			for _, node in pairs(chunk) do
+				local ndx = node.Position.X - goalPos.X
+				local ndz = node.Position.Z - goalPos.Z
+				local dSq = ndx * ndx + ndz * ndz
+				if dSq < bestDistSq then
+					bestDistSq = dSq
+					bestNode = node
+				end
+			end
+		end
+	end
+	if bestNode then
+		return bestNode.Position, newlyBaked
+	end
+	return effectiveGoal, newlyBaked
+end
+
 function NavGraph:GetNearestNode(
 	position: Vector3,
 	maxSearchRadius: number?,
@@ -1454,9 +1789,11 @@ function NavGraph:Destroy()
 	table.clear(self.Columns)
 	table.clear(self.Chunks)
 	table.clear(self._dirtyChunks)
+	table.clear(self._bakedChunks)
 	table.clear(self.OffMeshLinks)
 	table.clear(self.CostVolumes)
 	table.clear(self._linkEdgeRefs)
 end
 
 return NavGraph
+

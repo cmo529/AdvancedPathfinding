@@ -35,6 +35,7 @@ export type AgentConfig = {
 	Profile: AgentProfile?,
 	WaypointReachRadius: number?,
 	GoalReachRadius: number?,
+	VerticalReachTolerance: number?,
 	MoveSpeed: number?,
 	StuckTimeout: number?,
 	StuckDistanceThreshold: number?,
@@ -43,6 +44,8 @@ export type AgentConfig = {
 	AutoReplan: boolean?,
 	AutoStep: boolean?,
 	ManualLinkHandling: boolean?,
+	StreamHorizon: number?,
+	StreamCorridorWidth: number?,
 }
 
 local function wrapHumanoidRig(rig: Model): MoverAdapter
@@ -50,6 +53,26 @@ local function wrapHumanoidRig(rig: Model): MoverAdapter
 	assert(humanoid, "PathAgent Rig must contain a Humanoid")
 	local rootPart = rig.PrimaryPart or rig:FindFirstChild("HumanoidRootPart") :: BasePart?
 	assert(rootPart, "PathAgent Rig must have PrimaryPart or HumanoidRootPart")
+
+	-- Smooth lock-on orientation constraint (used only when SetFaceTarget is active)
+	local faceAttach = rootPart:FindFirstChild("PathAgentFaceAttachment") :: Attachment?
+	if not faceAttach then
+		faceAttach = Instance.new("Attachment")
+		faceAttach.Name = "PathAgentFaceAttachment"
+		faceAttach.Parent = rootPart
+	end
+	local alignOrient = rootPart:FindFirstChild("PathAgentAlignOrientation") :: AlignOrientation?
+	if not alignOrient then
+		alignOrient = Instance.new("AlignOrientation")
+		alignOrient.Name = "PathAgentAlignOrientation"
+		alignOrient.Mode = Enum.OrientationAlignmentMode.OneAttachment
+		alignOrient.Attachment0 = faceAttach
+		alignOrient.RigidityEnabled = false
+		alignOrient.MaxTorque = 1e6
+		alignOrient.Responsiveness = 85
+		alignOrient.Enabled = false
+		alignOrient.Parent = rootPart
+	end
 
 	return {
 		GetPosition = function(): Vector3
@@ -72,9 +95,11 @@ local function wrapHumanoidRig(rig: Model): MoverAdapter
 			humanoid:MoveTo(rootPart.Position)
 		end,
 		LaunchBallistic = function(velocity: Vector3)
-			local flat = Vector3.new(velocity.X, 0, velocity.Z)
-			if flat.Magnitude > 0.1 then
-				rootPart.CFrame = CFrame.lookAt(rootPart.Position, rootPart.Position + flat)
+			if not alignOrient.Enabled then
+				local flat = Vector3.new(velocity.X, 0, velocity.Z)
+				if flat.Magnitude > 0.1 then
+					rootPart.CFrame = CFrame.lookAt(rootPart.Position, rootPart.Position + flat)
+				end
 			end
 			humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
 			humanoid.Jump = true
@@ -90,6 +115,21 @@ local function wrapHumanoidRig(rig: Model): MoverAdapter
 		end,
 		IsGrounded = function(): boolean
 			return humanoid.FloorMaterial ~= Enum.Material.Air and math.abs(rootPart.AssemblyLinearVelocity.Y) < 4.5
+		end,
+		SetFaceDirection = function(flatDir: Vector3?)
+			if flatDir then
+				local fx, fz = flatDir.X, flatDir.Z
+				local fMag = math.sqrt(fx * fx + fz * fz)
+				if fMag > 1e-3 then
+					humanoid.AutoRotate = false
+					local unit = Vector3.new(fx / fMag, 0, fz / fMag)
+					alignOrient.CFrame = CFrame.lookAt(Vector3.zero, unit)
+					alignOrient.Enabled = true
+					return
+				end
+			end
+			alignOrient.Enabled = false
+			humanoid.AutoRotate = true
 		end,
 	}
 end
@@ -111,10 +151,16 @@ function PathAgent.new(config: AgentConfig)
 	local id = "PathAgent_" .. tostring(_agentCounter)
 	local radius = if config.Profile then config.Profile.Radius else config.NavGraph.AgentRadius
 	local moveSpeed = config.MoveSpeed or 16
+	local vertTol = config.VerticalReachTolerance or 4.5
 	if config.Rig then
 		local hum = config.Rig:FindFirstChildOfClass("Humanoid")
+		local rp = config.Rig.PrimaryPart or config.Rig:FindFirstChild("HumanoidRootPart") :: BasePart?
 		if hum and config.MoveSpeed == nil then
 			moveSpeed = hum.WalkSpeed
+		end
+		if hum and rp and config.VerticalReachTolerance == nil then
+			-- Auto-scale vertical tolerance for tall rigs (e.g. giant bosses)
+			vertTol = math.max(4.5, hum.HipHeight + rp.Size.Y * 0.5 + 2.0)
 		end
 	end
 
@@ -129,6 +175,7 @@ function PathAgent.new(config: AgentConfig)
 		Profile = config.Profile,
 		WaypointReachRadius = config.WaypointReachRadius or 2.8,
 		GoalReachRadius = config.GoalReachRadius or 3.0,
+		VerticalReachTolerance = vertTol,
 		MoveSpeed = moveSpeed,
 		StuckTimeout = config.StuckTimeout or 2.2,
 		StuckDistanceThreshold = config.StuckDistanceThreshold or 0.75,
@@ -136,6 +183,8 @@ function PathAgent.new(config: AgentConfig)
 		RepathDistance = config.RepathDistance or 4.0,
 		AutoReplan = if config.AutoReplan ~= nil then config.AutoReplan else true,
 		ManualLinkHandling = config.ManualLinkHandling == true,
+		StreamHorizon = config.StreamHorizon or 128,
+		StreamCorridorWidth = config.StreamCorridorWidth or 32,
 
 		-- Public signals
 		WaypointReached = Signal.new(),
@@ -151,6 +200,8 @@ function PathAgent.new(config: AgentConfig)
 		_paused = false,
 		_destroyed = false,
 		_goal = nil :: Vector3?,
+		_horizonGoal = nil :: Vector3?,
+		_streamDetourBoost = 0,
 		_queryOptions = nil :: QueryOptions?,
 		_currentPath = nil :: PathResult?,
 		_waypointIndex = 1,
@@ -160,6 +211,7 @@ function PathAgent.new(config: AgentConfig)
 		_followTarget = nil :: any,
 		_followLastGoal = nil :: Vector3?,
 		_followCheckTimer = 0,
+		_faceTarget = nil :: any,
 		_flowField = nil :: any,
 		_stuckTimer = 0,
 		_lastCheckPos = mover.GetPosition(),
@@ -201,13 +253,25 @@ function PathAgent:_applyPathResult(result: PathResult)
 
 	if (result.Status == "Success" or result.Status == "Partial") and #result.Waypoints > 0 then
 		self._currentPath = result
-		-- Skip waypoint 1 if already right on top of it and more waypoints remain
+		-- Skip waypoint 1 if already right on top of it or already past it along the Walk segment
 		if #result.Waypoints > 1 then
 			local pos = self.Mover.GetPosition()
-			local wp1 = result.Waypoints[1].Position
+			local wp1Obj = result.Waypoints[1]
+			local wp2Obj = result.Waypoints[2]
+			local wp1 = wp1Obj.Position
+			local wp2 = wp2Obj.Position
 			local flatDist = Vector3.new(wp1.X - pos.X, 0, wp1.Z - pos.Z).Magnitude
-			if flatDist <= self.WaypointReachRadius and math.abs(wp1.Y - pos.Y) <= 4 then
+			if flatDist <= self.WaypointReachRadius and math.abs(wp1.Y - pos.Y) <= self.VerticalReachTolerance then
 				self._waypointIndex = 2
+			elseif wp1Obj.Action == "Walk" and wp2Obj.Action == "Walk" then
+				local v1 = Vector3.new(wp1.X - pos.X, 0, wp1.Z - pos.Z)
+				local seg = Vector3.new(wp2.X - wp1.X, 0, wp2.Z - wp1.Z)
+				local cellSize = self.NavGraph.CellSize or 4
+				if v1.Magnitude <= cellSize * 1.15 and v1:Dot(seg) < 0 and math.abs(wp1.Y - pos.Y) <= self.VerticalReachTolerance then
+					self._waypointIndex = 2
+				else
+					self._waypointIndex = 1
+				end
 			else
 				self._waypointIndex = 1
 			end
@@ -233,12 +297,26 @@ function PathAgent:_computePath(goal: Vector3, options: QueryOptions?)
 		opts.AgentProfile = self.Profile
 	end
 
+	local planGoal = goal
+	if self.NavGraph.Streaming then
+		local hw = self.StreamCorridorWidth + self._streamDetourBoost
+		local effectiveGoal = self.NavGraph:EnsureCorridorBaked(startPos, goal, hw, self.StreamHorizon)
+		planGoal = effectiveGoal
+		self._horizonGoal = effectiveGoal
+		self._graphVersionAtPlan = self.NavGraph.Version
+		if opts.AllowPartialPath == nil then
+			opts.AllowPartialPath = true
+		end
+	else
+		self._horizonGoal = goal
+	end
+
 	if self.Scheduler then
 		self._pendingHandle = self.Scheduler:Enqueue({
 			NavGraph = self.NavGraph,
 			HierarchicalGraph = self.HierarchicalGraph or opts.HierarchicalGraph,
 			Start = startPos,
-			Goal = goal,
+			Goal = planGoal,
 			Options = opts,
 			Callback = function(result: PathResult)
 				self._pendingHandle = nil
@@ -252,9 +330,9 @@ function PathAgent:_computePath(goal: Vector3, options: QueryOptions?)
 		local hpa = self.HierarchicalGraph or opts.HierarchicalGraph
 		local result: PathResult
 		if (opts.Algorithm == "HPA" or (opts.Algorithm == nil and hpa ~= nil)) and hpa ~= nil then
-			result = HPASolver.FindPath(hpa, startPos, goal, opts)
+			result = HPASolver.FindPath(hpa, startPos, planGoal, opts)
 		else
-			result = AStar.FindPath(self.NavGraph, startPos, goal, opts)
+			result = AStar.FindPath(self.NavGraph, startPos, planGoal, opts)
 		end
 		if (result.Status == "Success" or result.Status == "Partial") and opts.SmoothPath ~= false then
 			local sStart = os.clock()
@@ -264,6 +342,23 @@ function PathAgent:_computePath(goal: Vector3, options: QueryOptions?)
 		end
 		self:_applyPathResult(result)
 	end
+end
+
+function PathAgent:SetPath(result: PathResult, goal: Vector3?, options: QueryOptions?)
+	if self._destroyed then
+		return
+	end
+	self:_cancelPendingRequest()
+	self._mode = "Path"
+	self._paused = false
+	self._waitingForLink = false
+	self._followTarget = nil
+	self._flowField = nil
+	self._goal = goal or (if #result.Waypoints > 0 then result.Waypoints[#result.Waypoints].Position else nil)
+	if options then
+		self._queryOptions = options
+	end
+	self:_applyPathResult(result)
 end
 
 function PathAgent:MoveTo(goal: Vector3, options: QueryOptions?)
@@ -315,8 +410,14 @@ function PathAgent:FollowFlowField(flowField: any, options: QueryOptions?)
 	self._queryOptions = options
 end
 
-function PathAgent:_resolveTargetPos(): Vector3?
-	local t = self._followTarget
+function PathAgent:SetFaceTarget(target: any)
+	self._faceTarget = target
+	if target == nil and self.Mover.SetFaceDirection then
+		self.Mover.SetFaceDirection(nil)
+	end
+end
+
+function PathAgent:_resolvePointTarget(t: any): Vector3?
 	if not t then
 		return nil
 	end
@@ -333,6 +434,10 @@ function PathAgent:_resolveTargetPos(): Vector3?
 		return t :: Vector3
 	end
 	return nil
+end
+
+function PathAgent:_resolveTargetPos(): Vector3?
+	return self:_resolvePointTarget(self._followTarget)
 end
 
 function PathAgent:_checkLookaheadBlocked(): boolean
@@ -533,6 +638,13 @@ function PathAgent:Step(dt: number)
 
 	local pos = self.Mover.GetPosition()
 	local vel = self.Mover.GetVelocity()
+	-- Lock-on facing update (runs every tick even while strafing, backpedaling, or jumping!)
+	if self._faceTarget ~= nil and self.Mover.SetFaceDirection then
+		local fPos = self:_resolvePointTarget(self._faceTarget)
+		if fPos then
+			self.Mover.SetFaceDirection(Vector3.new(fPos.X - pos.X, 0, fPos.Z - pos.Z))
+		end
+	end
 	if self.LocalAvoidance then
 		local r = if self.Profile then self.Profile.Radius else self.NavGraph.AgentRadius
 		self.LocalAvoidance:UpdateAgentState(self.Id, pos, vel, r)
@@ -569,19 +681,34 @@ function PathAgent:Step(dt: number)
 		return
 	end
 
-	-- FollowTarget hysteretic replanning
+	-- FollowTarget hysteretic replanning (continues pursuing even stationary distant targets!)
 	if self._mode == "FollowTarget" then
 		self._followCheckTimer += dt
 		if self._followCheckTimer >= 0.25 then
 			self._followCheckTimer = 0
 			local tPos = self:_resolveTargetPos()
 			if tPos then
-				if not self._followLastGoal or (tPos - self._followLastGoal).Magnitude >= self.RepathDistance then
+				local distToT = (tPos - pos).Magnitude
+				local needsPlan = (not self._currentPath and distToT > self.GoalReachRadius)
+					or not self._followLastGoal
+					or (tPos - self._followLastGoal).Magnitude >= self.RepathDistance
+				if needsPlan then
 					self._goal = tPos
 					self._followLastGoal = tPos
 					self:_computePath(tPos, self._queryOptions)
 				end
 			end
+		end
+	end
+
+	-- Seamless horizon advancement for universal whole-map streaming pursuit
+	if self.NavGraph.Streaming and self._goal and self._horizonGoal and not self._transition and not self._pendingHandle then
+		local distFinal = (Vector3.new(self._goal.X - pos.X, 0, self._goal.Z - pos.Z)).Magnitude
+		local horizonGap = (Vector3.new(self._horizonGoal.X - self._goal.X, 0, self._horizonGoal.Z - self._goal.Z)).Magnitude
+		local distHorizon = (Vector3.new(self._horizonGoal.X - pos.X, 0, self._horizonGoal.Z - pos.Z)).Magnitude
+		if distFinal > self.GoalReachRadius and horizonGap > 6 and distHorizon <= math.max(self.StreamHorizon * 0.35, 36) then
+			self:_computePath(self._goal, self._queryOptions)
+			return
 		end
 	end
 
@@ -605,11 +732,19 @@ function PathAgent:Step(dt: number)
 	local idx = self._waypointIndex
 	if idx > #wps then
 		local finalGoal = self._goal or wps[#wps].Position
+		if self.NavGraph.Streaming and self._goal and (Vector3.new(self._goal.X - pos.X, 0, self._goal.Z - pos.Z)).Magnitude > self.GoalReachRadius + 2.0 then
+			if self._horizonGoal and (Vector3.new(self._horizonGoal.X - pos.X, 0, self._horizonGoal.Z - pos.Z)).Magnitude <= 12 then
+				self._streamDetourBoost = math.min(self._streamDetourBoost + 24, 72)
+			end
+			self:_computePath(self._goal, self._queryOptions)
+			return
+		end
 		if self._mode == "Path" then
 			self._mode = "Idle"
 		end
 		self._currentPath = nil
 		self._transition = nil
+		self._streamDetourBoost = 0
 		self.Mover.Stop()
 		self.GoalReached:Fire(finalGoal)
 		return
@@ -654,6 +789,9 @@ function PathAgent:Step(dt: number)
 		self._lastCheckPos = pos
 		if moved < self.StuckDistanceThreshold then
 			self.Stuck:Fire(pos, idx)
+			if self.NavGraph.Streaming then
+				self._streamDetourBoost = math.min(self._streamDetourBoost + 24, 72)
+			end
 			if self.AutoReplan and self._goal and not self._pendingHandle then
 				self:_computePath(self._goal, self._queryOptions)
 			end
@@ -700,11 +838,16 @@ function PathAgent:Step(dt: number)
 		elseif approachingTransition
 		then 1.8
 		else self.WaypointReachRadius
-	if flatDist <= reachR and dy <= 4.2 then
+	if flatDist <= reachR and dy <= self.VerticalReachTolerance then
 		self.WaypointReached:Fire(idx, wp)
+		self._streamDetourBoost = 0
 		self._waypointIndex = idx + 1
 		if self._waypointIndex > #wps then
 			local finalGoal = self._goal or wpPos
+			if self.NavGraph.Streaming and self._goal and (Vector3.new(self._goal.X - pos.X, 0, self._goal.Z - pos.Z)).Magnitude > self.GoalReachRadius + 2.0 then
+				self:_computePath(self._goal, self._queryOptions)
+				return
+			end
 			if self._mode == "Path" then
 				self._mode = "Idle"
 			end
@@ -759,6 +902,8 @@ function PathAgent:Cancel()
 	self._transition = nil
 	self._currentPath = nil
 	self._goal = nil
+	self._horizonGoal = nil
+	self._streamDetourBoost = 0
 	self._followTarget = nil
 	self._flowField = nil
 	self.Mover.Stop()
@@ -780,6 +925,10 @@ function PathAgent:Destroy()
 		return
 	end
 	self._destroyed = true
+	self._faceTarget = nil
+	if self.Mover.SetFaceDirection then
+		self.Mover.SetFaceDirection(nil)
+	end
 	self:Cancel()
 	if self._conn then
 		self._conn:Disconnect()
@@ -798,3 +947,4 @@ function PathAgent:Destroy()
 end
 
 return PathAgent
+

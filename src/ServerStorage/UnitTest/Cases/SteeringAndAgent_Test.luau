@@ -184,4 +184,52 @@ return function(t)
 		expect.truthy(stuckFired)
 		agent:Destroy()
 	end)
+
+	-- Universal streaming PathAgent pursues a distant target 260+ studs away across multiple horizons.
+	t.test("Streaming PathAgent pursues a distant target 260+ studs away across multiple horizons", function()
+		local ignore = {}
+		local arena = workspace:FindFirstChild("BossArena")
+		if arena then table.insert(ignore, arena) end
+		local g = AP.CreateUniversalNavGraph({
+			CellSize = 4,
+			ChunkSize = 8,
+			IgnoreInstances = ignore,
+		})
+		local curPos = Vector3.new(160, 0, 160)
+		local targetPos = Vector3.new(160, 0, 420)
+		local mover = {
+			GetPosition = function() return curPos end,
+			GetVelocity = function() return Vector3.zero end,
+			MoveTo = function(target)
+				local delta = Vector3.new(target.X - curPos.X, 0, target.Z - curPos.Z)
+				if delta.Magnitude > 0.05 then
+					curPos += delta.Unit * math.min(delta.Magnitude, 2.4)
+				end
+			end,
+			Jump = function() end,
+			Teleport = function(target) curPos = target end,
+			Stop = function() end,
+		}
+		local agent = AP.CreateAgent({
+			Mover = mover,
+			NavGraph = g,
+			AutoStep = false,
+			MoveSpeed = 24,
+			StreamHorizon = 80,
+			StreamCorridorWidth = 24,
+			GoalReachRadius = 4.0,
+		})
+		local reached = false
+		agent.GoalReached:Connect(function() reached = true end)
+		agent:MoveTo(targetPos, { SmoothPath = false })
+		for _ = 1, 200 do
+			agent:Step(0.1)
+			if reached then break end
+		end
+		task.wait()
+		expect.truthy(reached)
+		expect.truthy((curPos - targetPos).Magnitude <= 4.5)
+		agent:Destroy()
+		g:Destroy()
+	end)
 end

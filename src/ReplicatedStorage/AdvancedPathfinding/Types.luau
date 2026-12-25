@@ -88,6 +88,8 @@ export type QueryOptions = {
 	TimeBudgetMs: number?,
 	YieldOnBudget: boolean?,
 	ExcludeTags: { [string]: boolean }?,
+	MoveSpeed: number?,
+	DynamicCostFn: ((node: NavNode, edge: NavEdge, arrivalTime: number?) -> number?)?,
 	HierarchicalGraph: any?,
 	CancelToken: { IsCancelled: boolean }?,
 }
@@ -135,6 +137,9 @@ export type NavGraphConfig = {
 	TagCosts: { [string]: number }?,
 	ImpassableTags: { [string]: boolean }?,
 	BakeYieldInterval: number?,
+	Streaming: boolean?,
+	MaxCachedChunks: number?,
+	StreamVerticalPadding: number?,
 }
 
 export type MoverAdapter = {
@@ -147,6 +152,7 @@ export type MoverAdapter = {
 	LaunchBallistic: ((velocity: Vector3) -> ())?,
 	SteerAirborne: ((targetPos: Vector3, desiredVel: Vector3) -> ())?,
 	IsGrounded: (() -> boolean)?,
+	SetFaceDirection: ((flatDir: Vector3?) -> ())?,
 }
 
 local Types = {}
