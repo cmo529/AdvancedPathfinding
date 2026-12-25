@@ -1,0 +1,8 @@
+# Roblox / Rojo lock & temp files
+*.rbxl.lock
+*.rbxlx.lock
+*.sourcemap.json
+
+# OS files
+.DS_Store
+Thumbs.db

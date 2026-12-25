@@ -1,0 +1,33 @@
+{
+  "name": "AdvancedPathfinding",
+  "tree": {
+    "$className": "DataModel",
+    "ReplicatedStorage": {
+      "$ignoreUnknownInstances": true,
+      "AdvancedPathfinding": {
+        "$path": "src/ReplicatedStorage/AdvancedPathfinding"
+      },
+      "PathfindingSimRemotes": {
+        "$className": "Folder",
+        "SimAction": {
+          "$className": "RemoteEvent"
+        },
+        "SimState": {
+          "$className": "RemoteEvent"
+        }
+      }
+    },
+    "ServerScriptService": {
+      "$ignoreUnknownInstances": true,
+      "$path": "src/ServerScriptService"
+    },
+    "ServerStorage": {
+      "$ignoreUnknownInstances": true,
+      "$path": "src/ServerStorage"
+    },
+    "StarterGui": {
+      "$ignoreUnknownInstances": true,
+      "$path": "src/StarterGui"
+    }
+  }
+}
