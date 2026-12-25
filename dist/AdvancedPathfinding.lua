@@ -28,8 +28,6 @@ end
 
 -- Module: Core/HierarchicalGraph
 __modules["Core/HierarchicalGraph"] = function(require)
---!strict
---!native
 --[[
 	AdvancedPathfinding.Core.HierarchicalGraph
 	Two-level HPA* (Hierarchical Pathfinding A*) abstraction over NavGraph chunks.
@@ -741,8 +739,6 @@ end
 
 -- Module: Core/NavGraph
 __modules["Core/NavGraph"] = function(require)
---!strict
---!native
 --[[
 	AdvancedPathfinding.Core.NavGraph
 	Custom multi-layer 3D voxel/column navigation graph baked directly from Roblox geometry.
@@ -931,6 +927,9 @@ function NavGraph.new(config: NavGraphConfig?)
 		MoveSpeed = moveSpeed,
 		MaxJumpHorizSpeed = maxJumpHorizSpeed,
 		BakeYieldInterval = if cfg.BakeYieldInterval ~= nil then cfg.BakeYieldInterval else 150,
+		Streaming = cfg.Streaming == true,
+		MaxCachedChunks = cfg.MaxCachedChunks or 80,
+		StreamVerticalPadding = cfg.StreamVerticalPadding or 60,
 
 		RaycastParams = rayParams,
 		OverlapParams = overlapParams,
@@ -944,6 +943,8 @@ function NavGraph.new(config: NavGraphConfig?)
 		OffMeshLinks = {} :: { [string]: OffMeshLink },
 		CostVolumes = {} :: { [string]: CostModifierVolume },
 		_dirtyChunks = {} :: { [number]: boolean },
+		_bakedChunks = {} :: { [number]: number },
+		_streamStamp = 0,
 		_nextNodeId = 1,
 		_linkEdgeRefs = {} :: { [string]: { NavEdge } },
 		_isSynthetic = false,
@@ -1266,10 +1267,10 @@ function NavGraph:_hasHeadroom(pos: Vector3, surfacePart: Instance?): boolean
 	return true
 end
 
-function NavGraph:_sampleColumn(gx: number, gz: number)
+function NavGraph:_sampleColumn(gx: number, gz: number, overrideTopY: number?, overrideBottomY: number?)
 	local wx, wz = self:GridToWorldXZ(gx, gz)
-	local curY = self.BoundsMax.Y + 2
-	local minY = self.BoundsMin.Y
+	local curY = overrideTopY or (self.BoundsMax.Y + 2)
+	local minY = overrideBottomY or self.BoundsMin.Y
 	local lastY = math.huge
 	local maxLayers = self.MaxLayersPerColumn
 	local rayDir = Vector3.new(0, minY - curY - 1, 0)
@@ -1860,6 +1861,8 @@ function NavGraph:Bake(yieldOnBudget: boolean?): number
 	table.clear(self.Columns)
 	table.clear(self.Chunks)
 	table.clear(self._dirtyChunks)
+	table.clear(self._bakedChunks)
+	self._streamStamp = 0
 	table.clear(self._linkEdgeRefs)
 	self._nextNodeId = 1
 	self.NodeCount = 0
@@ -2061,6 +2064,295 @@ function NavGraph:UpdateDirtyChunks(yieldOnBudget: boolean?): number
 	return #dirtyList
 end
 
+function NavGraph:_evictStaleChunks(protectedSet: { [number]: boolean })
+	local maxCached = self.MaxCachedChunks
+	if maxCached <= 0 then
+		return
+	end
+	local count = 0
+	local candidates: { { Key: number, Stamp: number } } = {}
+	for ck, stamp in pairs(self._bakedChunks) do
+		count += 1
+		if not protectedSet[ck] then
+			table.insert(candidates, { Key = ck, Stamp = stamp })
+		end
+	end
+	if count <= maxCached then
+		return
+	end
+	table.sort(candidates, function(a, b)
+		return a.Stamp < b.Stamp
+	end)
+	local toEvict = count - maxCached
+	local evicted = 0
+	local toRemove: { number } = {}
+	for i = 1, #candidates do
+		if evicted >= toEvict then
+			break
+		end
+		local ck = candidates[i].Key
+		local chunk = self.Chunks[ck]
+		if chunk then
+			for id in pairs(chunk) do
+				table.insert(toRemove, id)
+			end
+		end
+		self._bakedChunks[ck] = nil
+		evicted += 1
+	end
+	for i = 1, #toRemove do
+		self:_removeNode(toRemove[i])
+	end
+end
+
+function NavGraph:_rebuildClearanceForChunks(chunkSet: { [number]: boolean })
+	local queue: { NavNode } = {}
+	local qHead = 1
+	local maxClear = self.CellSize * 8
+
+	for ck in pairs(chunkSet) do
+		local chunk = self.Chunks[ck]
+		if chunk then
+			for _, node in pairs(chunk) do
+				local walkCount = 0
+				for _, e in ipairs(node.Edges) do
+					if e.Action == "Walk" then
+						walkCount += 1
+					end
+				end
+				if walkCount < 8 then
+					node.Clearance = self.CellSize * 0.5
+					table.insert(queue, node)
+				else
+					node.Clearance = maxClear
+				end
+			end
+		end
+	end
+
+	while qHead <= #queue do
+		local cur = queue[qHead]
+		qHead += 1
+		local nextClear = cur.Clearance + self.CellSize
+		if nextClear >= maxClear then
+			continue
+		end
+		for _, e in ipairs(cur.Edges) do
+			if e.Action == "Walk" then
+				local nb = self.Nodes[e.To]
+				if nb and chunkSet[nb.ChunkKey] and nextClear < nb.Clearance then
+					nb.Clearance = nextClear
+					table.insert(queue, nb)
+				end
+			end
+		end
+	end
+end
+
+function NavGraph:EnsureChunksBaked(chunkList: { { number } }, topY: number, bottomY: number): number
+	self._streamStamp += 1
+	local stamp = self._streamStamp
+	local newChunks: { { number } } = {}
+	local newSet: { [number]: boolean } = {}
+	local protectedSet: { [number]: boolean } = {}
+
+	for i = 1, #chunkList do
+		local pair = chunkList[i]
+		local cx, cz = pair[1], pair[2]
+		local ck = pack2D(cx, cz)
+		protectedSet[ck] = true
+		if self._bakedChunks[ck] == nil then
+			self._bakedChunks[ck] = stamp
+			newSet[ck] = true
+			table.insert(newChunks, { cx, cz, ck })
+		else
+			self._bakedChunks[ck] = stamp
+		end
+	end
+
+	if #newChunks == 0 then
+		return 0
+	end
+
+	local chunkSize = self.ChunkSize
+	local newNodes: { NavNode } = {}
+	local minGX, maxGX = math.huge, -math.huge
+	local minGZ, maxGZ = math.huge, -math.huge
+
+	for i = 1, #newChunks do
+		local info = newChunks[i]
+		local cx, cz, ck = info[1], info[2], info[3]
+		local startGX = cx * chunkSize
+		local endGX = (cx + 1) * chunkSize - 1
+		local startGZ = cz * chunkSize
+		local endGZ = (cz + 1) * chunkSize - 1
+		if startGX < minGX then minGX = startGX end
+		if endGX > maxGX then maxGX = endGX end
+		if startGZ < minGZ then minGZ = startGZ end
+		if endGZ > maxGZ then maxGZ = endGZ end
+		for gx = startGX, endGX do
+			for gz = startGZ, endGZ do
+				self:_sampleColumn(gx, gz, topY, bottomY)
+			end
+		end
+		local chunk = self.Chunks[ck]
+		if chunk then
+			for _, node in pairs(chunk) do
+				table.insert(newNodes, node)
+			end
+		end
+	end
+
+	for i = 1, #newNodes do
+		self:_buildNodeEdges(newNodes[i])
+	end
+
+	-- Reconnect seam nodes in adjacent already-baked chunks
+	local seamMargin = math.max(2, math.ceil(self.MaxJumpDistance / self.CellSize))
+	local padMinGX = minGX - seamMargin
+	local padMaxGX = maxGX + seamMargin
+	local padMinGZ = minGZ - seamMargin
+	local padMaxGZ = maxGZ + seamMargin
+
+	local neighborSet: { [number]: boolean } = {}
+	local clearSet: { [number]: boolean } = {}
+	for i = 1, #newChunks do
+		local cx, cz, ck = newChunks[i][1], newChunks[i][2], newChunks[i][3]
+		clearSet[ck] = true
+		for dx = -1, 1 do
+			for dz = -1, 1 do
+				local nck = pack2D(cx + dx, cz + dz)
+				protectedSet[nck] = true
+				if not newSet[nck] and self.Chunks[nck] then
+					neighborSet[nck] = true
+					clearSet[nck] = true
+				end
+			end
+		end
+	end
+
+	for nck in pairs(neighborSet) do
+		local chunk = self.Chunks[nck]
+		if chunk then
+			for _, node in pairs(chunk) do
+				if node.GX >= padMinGX and node.GX <= padMaxGX and node.GZ >= padMinGZ and node.GZ <= padMaxGZ then
+					self:_buildNodeEdges(node)
+				end
+			end
+		end
+	end
+
+	self:_rebuildClearanceForChunks(clearSet)
+	self:_reattachAllLinks()
+	self:_evictStaleChunks(protectedSet)
+	self.Version += 1
+
+	local affected: { number } = {}
+	for ck in pairs(clearSet) do
+		table.insert(affected, ck)
+	end
+	self.OnChunksUpdated:Fire(affected)
+	return #newChunks
+end
+
+function NavGraph:EnsureRegionBaked(minPos: Vector3, maxPos: Vector3): number
+	local minGX, minGZ = self:WorldToGrid(minPos)
+	local maxGX, maxGZ = self:WorldToGrid(maxPos)
+	local minCX, minCZ = self:GridToChunk(minGX, minGZ)
+	local maxCX, maxCZ = self:GridToChunk(maxGX, maxGZ)
+	local list: { { number } } = {}
+	for cx = minCX, maxCX do
+		for cz = minCZ, maxCZ do
+			table.insert(list, { cx, cz })
+		end
+	end
+	local topY = math.max(minPos.Y, maxPos.Y) + self.StreamVerticalPadding
+	local botY = math.min(minPos.Y, maxPos.Y) - self.StreamVerticalPadding
+	return self:EnsureChunksBaked(list, topY, botY)
+end
+
+function NavGraph:EnsureCorridorBaked(
+	startPos: Vector3,
+	goalPos: Vector3,
+	halfWidth: number?,
+	maxHorizon: number?
+): (Vector3, number)
+	local horizon = maxHorizon or 128
+	local hw = halfWidth or 32
+	local dx = goalPos.X - startPos.X
+	local dz = goalPos.Z - startPos.Z
+	local flatDist = math.sqrt(dx * dx + dz * dz)
+
+	local effectiveGoal = goalPos
+	if flatDist > horizon then
+		local scale = horizon / flatDist
+		effectiveGoal = Vector3.new(
+			startPos.X + dx * scale,
+			startPos.Y + (goalPos.Y - startPos.Y) * scale,
+			startPos.Z + dz * scale
+		)
+	end
+
+	local chunkWorld = self.ChunkSize * self.CellSize
+	local stepLen = math.max(chunkWorld * 0.5, 12)
+	local segDx = effectiveGoal.X - startPos.X
+	local segDz = effectiveGoal.Z - startPos.Z
+	local segDist = math.sqrt(segDx * segDx + segDz * segDz)
+	local steps = math.max(1, math.ceil(segDist / stepLen))
+
+	local seen: { [number]: boolean } = {}
+	local chunkList: { { number } } = {}
+	for s = 0, steps do
+		local alpha = s / steps
+		local px = startPos.X + segDx * alpha
+		local pz = startPos.Z + segDz * alpha
+		local minGX, minGZ = self:WorldToGrid(Vector3.new(px - hw, 0, pz - hw))
+		local maxGX, maxGZ = self:WorldToGrid(Vector3.new(px + hw, 0, pz + hw))
+		local minCX, minCZ = self:GridToChunk(minGX, minGZ)
+		local maxCX, maxCZ = self:GridToChunk(maxGX, maxGZ)
+		for cx = minCX, maxCX do
+			for cz = minCZ, maxCZ do
+				local ck = pack2D(cx, cz)
+				if not seen[ck] then
+					seen[ck] = true
+					table.insert(chunkList, { cx, cz })
+				end
+			end
+		end
+	end
+
+	local topY = math.max(startPos.Y, effectiveGoal.Y) + self.StreamVerticalPadding
+	local botY = math.min(startPos.Y, effectiveGoal.Y) - self.StreamVerticalPadding
+	local newlyBaked = self:EnsureChunksBaked(chunkList, topY, botY)
+
+	-- Snap horizon goal to nearest walkable baked node (avoids InvalidEndpoints over gaps/buildings)
+	local nearest = self:GetNearestNode(effectiveGoal, math.max(hw, 24))
+	if nearest then
+		return nearest.Position, newlyBaked
+	end
+
+	local bestNode: NavNode? = nil
+	local bestDistSq = math.huge
+	for ck in pairs(seen) do
+		local chunk = self.Chunks[ck]
+		if chunk then
+			for _, node in pairs(chunk) do
+				local ndx = node.Position.X - goalPos.X
+				local ndz = node.Position.Z - goalPos.Z
+				local dSq = ndx * ndx + ndz * ndz
+				if dSq < bestDistSq then
+					bestDistSq = dSq
+					bestNode = node
+				end
+			end
+		end
+	end
+	if bestNode then
+		return bestNode.Position, newlyBaked
+	end
+	return effectiveGoal, newlyBaked
+end
+
 function NavGraph:GetNearestNode(
 	position: Vector3,
 	maxSearchRadius: number?,
@@ -2235,6 +2527,7 @@ function NavGraph:Destroy()
 	table.clear(self.Columns)
 	table.clear(self.Chunks)
 	table.clear(self._dirtyChunks)
+	table.clear(self._bakedChunks)
 	table.clear(self.OffMeshLinks)
 	table.clear(self.CostVolumes)
 	table.clear(self._linkEdgeRefs)
@@ -2245,8 +2538,6 @@ end
 
 -- Module: DataStructures/BinaryHeap
 __modules["DataStructures/BinaryHeap"] = function(require)
---!strict
---!native
 --[[
 	AdvancedPathfinding.DataStructures.BinaryHeap
 	Indexed binary min-heap with O(log n) Push, Pop, DecreaseKey, and UpdateOrPush.
@@ -2449,8 +2740,6 @@ end
 
 -- Module: DataStructures/SpatialHash
 __modules["DataStructures/SpatialHash"] = function(require)
---!strict
---!native
 --[[
 	AdvancedPathfinding.DataStructures.SpatialHash
 	Fast 3D spatial hash using nested integer buckets (no string allocations).
@@ -2724,7 +3013,6 @@ end
 
 -- Module: Debug/DebugVisualizer
 __modules["Debug/DebugVisualizer"] = function(require)
---!strict
 --[[
 	AdvancedPathfinding.Debug.DebugVisualizer
 	Zero-physics debug rendering using HandleAdornments attached to a single anchor Part.
@@ -3005,8 +3293,6 @@ end
 
 -- Module: Movement/LocalAvoidance
 __modules["Movement/LocalAvoidance"] = function(require)
---!strict
---!native
 --[[
 	AdvancedPathfinding.Movement.LocalAvoidance
 	Reciprocal Velocity Obstacle (RVO-inspired) local crowd avoidance powered by SpatialHash.
@@ -3270,7 +3556,6 @@ end
 
 -- Module: Movement/PathAgent
 __modules["Movement/PathAgent"] = function(require)
---!strict
 --[[
 	AdvancedPathfinding.Movement.PathAgent
 	Autonomous agent controller supporting:
@@ -3315,6 +3600,8 @@ type AgentConfig = {
 	AutoReplan: boolean?,
 	AutoStep: boolean?,
 	ManualLinkHandling: boolean?,
+	StreamHorizon: number?,
+	StreamCorridorWidth: number?,
 }
 
 local function wrapHumanoidRig(rig: Model): MoverAdapter
@@ -3452,6 +3739,8 @@ function PathAgent.new(config: AgentConfig)
 		RepathDistance = config.RepathDistance or 4.0,
 		AutoReplan = if config.AutoReplan ~= nil then config.AutoReplan else true,
 		ManualLinkHandling = config.ManualLinkHandling == true,
+		StreamHorizon = config.StreamHorizon or 128,
+		StreamCorridorWidth = config.StreamCorridorWidth or 32,
 
 		-- Public signals
 		WaypointReached = Signal.new(),
@@ -3467,6 +3756,8 @@ function PathAgent.new(config: AgentConfig)
 		_paused = false,
 		_destroyed = false,
 		_goal = nil :: Vector3?,
+		_horizonGoal = nil :: Vector3?,
+		_streamDetourBoost = 0,
 		_queryOptions = nil :: QueryOptions?,
 		_currentPath = nil :: PathResult?,
 		_waypointIndex = 1,
@@ -3562,12 +3853,26 @@ function PathAgent:_computePath(goal: Vector3, options: QueryOptions?)
 		opts.AgentProfile = self.Profile
 	end
 
+	local planGoal = goal
+	if self.NavGraph.Streaming then
+		local hw = self.StreamCorridorWidth + self._streamDetourBoost
+		local effectiveGoal = self.NavGraph:EnsureCorridorBaked(startPos, goal, hw, self.StreamHorizon)
+		planGoal = effectiveGoal
+		self._horizonGoal = effectiveGoal
+		self._graphVersionAtPlan = self.NavGraph.Version
+		if opts.AllowPartialPath == nil then
+			opts.AllowPartialPath = true
+		end
+	else
+		self._horizonGoal = goal
+	end
+
 	if self.Scheduler then
 		self._pendingHandle = self.Scheduler:Enqueue({
 			NavGraph = self.NavGraph,
 			HierarchicalGraph = self.HierarchicalGraph or opts.HierarchicalGraph,
 			Start = startPos,
-			Goal = goal,
+			Goal = planGoal,
 			Options = opts,
 			Callback = function(result: PathResult)
 				self._pendingHandle = nil
@@ -3581,9 +3886,9 @@ function PathAgent:_computePath(goal: Vector3, options: QueryOptions?)
 		local hpa = self.HierarchicalGraph or opts.HierarchicalGraph
 		local result: PathResult
 		if (opts.Algorithm == "HPA" or (opts.Algorithm == nil and hpa ~= nil)) and hpa ~= nil then
-			result = HPASolver.FindPath(hpa, startPos, goal, opts)
+			result = HPASolver.FindPath(hpa, startPos, planGoal, opts)
 		else
-			result = AStar.FindPath(self.NavGraph, startPos, goal, opts)
+			result = AStar.FindPath(self.NavGraph, startPos, planGoal, opts)
 		end
 		if (result.Status == "Success" or result.Status == "Partial") and opts.SmoothPath ~= false then
 			local sStart = os.clock()
@@ -3932,19 +4237,34 @@ function PathAgent:Step(dt: number)
 		return
 	end
 
-	-- FollowTarget hysteretic replanning
+	-- FollowTarget hysteretic replanning (continues pursuing even stationary distant targets!)
 	if self._mode == "FollowTarget" then
 		self._followCheckTimer += dt
 		if self._followCheckTimer >= 0.25 then
 			self._followCheckTimer = 0
 			local tPos = self:_resolveTargetPos()
 			if tPos then
-				if not self._followLastGoal or (tPos - self._followLastGoal).Magnitude >= self.RepathDistance then
+				local distToT = (tPos - pos).Magnitude
+				local needsPlan = (not self._currentPath and distToT > self.GoalReachRadius)
+					or not self._followLastGoal
+					or (tPos - self._followLastGoal).Magnitude >= self.RepathDistance
+				if needsPlan then
 					self._goal = tPos
 					self._followLastGoal = tPos
 					self:_computePath(tPos, self._queryOptions)
 				end
 			end
+		end
+	end
+
+	-- Seamless horizon advancement for universal whole-map streaming pursuit
+	if self.NavGraph.Streaming and self._goal and self._horizonGoal and not self._transition and not self._pendingHandle then
+		local distFinal = (Vector3.new(self._goal.X - pos.X, 0, self._goal.Z - pos.Z)).Magnitude
+		local horizonGap = (Vector3.new(self._horizonGoal.X - self._goal.X, 0, self._horizonGoal.Z - self._goal.Z)).Magnitude
+		local distHorizon = (Vector3.new(self._horizonGoal.X - pos.X, 0, self._horizonGoal.Z - pos.Z)).Magnitude
+		if distFinal > self.GoalReachRadius and horizonGap > 6 and distHorizon <= math.max(self.StreamHorizon * 0.35, 36) then
+			self:_computePath(self._goal, self._queryOptions)
+			return
 		end
 	end
 
@@ -3968,11 +4288,19 @@ function PathAgent:Step(dt: number)
 	local idx = self._waypointIndex
 	if idx > #wps then
 		local finalGoal = self._goal or wps[#wps].Position
+		if self.NavGraph.Streaming and self._goal and (Vector3.new(self._goal.X - pos.X, 0, self._goal.Z - pos.Z)).Magnitude > self.GoalReachRadius + 2.0 then
+			if self._horizonGoal and (Vector3.new(self._horizonGoal.X - pos.X, 0, self._horizonGoal.Z - pos.Z)).Magnitude <= 12 then
+				self._streamDetourBoost = math.min(self._streamDetourBoost + 24, 72)
+			end
+			self:_computePath(self._goal, self._queryOptions)
+			return
+		end
 		if self._mode == "Path" then
 			self._mode = "Idle"
 		end
 		self._currentPath = nil
 		self._transition = nil
+		self._streamDetourBoost = 0
 		self.Mover.Stop()
 		self.GoalReached:Fire(finalGoal)
 		return
@@ -4017,6 +4345,9 @@ function PathAgent:Step(dt: number)
 		self._lastCheckPos = pos
 		if moved < self.StuckDistanceThreshold then
 			self.Stuck:Fire(pos, idx)
+			if self.NavGraph.Streaming then
+				self._streamDetourBoost = math.min(self._streamDetourBoost + 24, 72)
+			end
 			if self.AutoReplan and self._goal and not self._pendingHandle then
 				self:_computePath(self._goal, self._queryOptions)
 			end
@@ -4065,9 +4396,14 @@ function PathAgent:Step(dt: number)
 		else self.WaypointReachRadius
 	if flatDist <= reachR and dy <= self.VerticalReachTolerance then
 		self.WaypointReached:Fire(idx, wp)
+		self._streamDetourBoost = 0
 		self._waypointIndex = idx + 1
 		if self._waypointIndex > #wps then
 			local finalGoal = self._goal or wpPos
+			if self.NavGraph.Streaming and self._goal and (Vector3.new(self._goal.X - pos.X, 0, self._goal.Z - pos.Z)).Magnitude > self.GoalReachRadius + 2.0 then
+				self:_computePath(self._goal, self._queryOptions)
+				return
+			end
 			if self._mode == "Path" then
 				self._mode = "Idle"
 			end
@@ -4122,6 +4458,8 @@ function PathAgent:Cancel()
 	self._transition = nil
 	self._currentPath = nil
 	self._goal = nil
+	self._horizonGoal = nil
+	self._streamDetourBoost = 0
 	self._followTarget = nil
 	self._flowField = nil
 	self.Mover.Stop()
@@ -4169,7 +4507,6 @@ end
 
 -- Module: Movement/PathScheduler
 __modules["Movement/PathScheduler"] = function(require)
---!strict
 --[[
 	AdvancedPathfinding.Movement.PathScheduler
 	Priority-queued async path request scheduler running within a per-frame millisecond budget.
@@ -4345,8 +4682,6 @@ end
 
 -- Module: Movement/ThreatMap
 __modules["Movement/ThreatMap"] = function(require)
---!strict
---!native
 --[[
 	AdvancedPathfinding.Movement.ThreatMap
 	Dynamic space-time threat evaluator for Boss PvP & tactical AI:
@@ -5282,7 +5617,6 @@ end
 
 -- Module: PostProcess/PathSmoother
 __modules["PostProcess/PathSmoother"] = function(require)
---!strict
 --[[
 	AdvancedPathfinding.PostProcess.PathSmoother
 	String-pulling line-of-sight optimizer + optional clamped Catmull-Rom corner smoothing.
@@ -5481,7 +5815,6 @@ end
 
 -- Module: Signal
 __modules["Signal"] = function(require)
---!strict
 --[[
 	AdvancedPathfinding.Signal
 	Lightweight, re-entrant-safe pure Luau signal implementation.
@@ -5605,8 +5938,6 @@ end
 
 -- Module: Solvers/AStar
 __modules["Solvers/AStar"] = function(require)
---!strict
---!native
 --[[
 	AdvancedPathfinding.Solvers.AStar
 	High-performance multi-algorithm graph solver:
@@ -6342,8 +6673,6 @@ end
 
 -- Module: Solvers/FlowField
 __modules["Solvers/FlowField"] = function(require)
---!strict
---!native
 --[[
 	AdvancedPathfinding.Solvers.FlowField
 	Reverse-edge Dijkstra integration & smoothed 3D vector flow field for crowd/swarm steering.
@@ -6556,8 +6885,6 @@ end
 
 -- Module: Solvers/HPASolver
 __modules["Solvers/HPASolver"] = function(require)
---!strict
---!native
 --[[
 	AdvancedPathfinding.Solvers.HPASolver
 	Hierarchical Pathfinding A* solver over HierarchicalGraph.
@@ -6905,7 +7232,6 @@ end
 
 -- Module: Types
 __modules["Types"] = function(require)
---!strict
 --[[
 	AdvancedPathfinding.Types
 	Shared strict Luau type definitions for the entire pathfinding system.
@@ -7044,6 +7370,9 @@ type NavGraphConfig = {
 	TagCosts: { [string]: number }?,
 	ImpassableTags: { [string]: boolean }?,
 	BakeYieldInterval: number?,
+	Streaming: boolean?,
+	MaxCachedChunks: number?,
+	StreamVerticalPadding: number?,
 }
 
 type MoverAdapter = {
@@ -7090,7 +7419,6 @@ end
 
 -- Module: init
 __modules["init"] = function(require)
---!strict
 --[[
 	AdvancedPathfinding
 	Complete custom 3D pathfinding engine for Roblox built from scratch (zero PathfindingService).
@@ -7170,6 +7498,218 @@ end
 
 function AdvancedPathfinding.CreateNavGraph(config: Types.NavGraphConfig?)
 	return NavGraph.new(config)
+end
+
+function AdvancedPathfinding.CreateUniversalNavGraph(config: Types.NavGraphConfig?)
+	local cfg: Types.NavGraphConfig = if config then table.clone(config) else {}
+	if cfg.Streaming == nil then cfg.Streaming = true end
+	if cfg.CellSize == nil then cfg.CellSize = 4 end
+	if cfg.ChunkSize == nil then cfg.ChunkSize = 8 end
+	if cfg.MaxCachedChunks == nil then cfg.MaxCachedChunks = 80 end
+	if cfg.StreamVerticalPadding == nil then cfg.StreamVerticalPadding = 60 end
+	if cfg.BakeYieldInterval == nil then cfg.BakeYieldInterval = 0 end
+	return NavGraph.new(cfg)
+end
+
+local function resolveFollowTarget(target: any): Vector3?
+	if target == nil then
+		return nil
+	end
+	local t = typeof(target)
+	if t == "Vector3" then
+		return target
+	elseif t == "function" then
+		return target()
+	elseif t == "Instance" then
+		if target:IsA("Player") then
+			local ch = target.Character
+			if ch then
+				local rp = ch.PrimaryPart or ch:FindFirstChild("HumanoidRootPart")
+				if rp and rp:IsA("BasePart") then
+					return rp.Position
+				end
+				return ch:GetPivot().Position
+			end
+			return nil
+		elseif target:IsA("BasePart") then
+			return target.Position
+		elseif target:IsA("Model") then
+			local rp = target.PrimaryPart or target:FindFirstChild("HumanoidRootPart")
+			if rp and rp:IsA("BasePart") then
+				return rp.Position
+			end
+			return target:GetPivot().Position
+		end
+	elseif t == "string" then
+		local Players = game:GetService("Players")
+		local q = string.lower(target)
+		local exact: Player? = nil
+		local partial: Player? = nil
+		for _, plr in ipairs(Players:GetPlayers()) do
+			local n = string.lower(plr.Name)
+			local dn = string.lower(plr.DisplayName)
+			if n == q or dn == q then
+				exact = plr
+				break
+			elseif (string.find(n, q, 1, true) or string.find(dn, q, 1, true)) and not partial then
+				partial = plr
+			end
+		end
+		local chosen = exact or partial
+		if chosen and chosen.Character then
+			local ch = chosen.Character
+			local rp = ch.PrimaryPart or ch:FindFirstChild("HumanoidRootPart")
+			if rp and rp:IsA("BasePart") then
+				return rp.Position
+			end
+			return ch:GetPivot().Position
+		end
+	end
+	return nil
+end
+
+function AdvancedPathfinding.FollowCharacter(followerOrTarget: any, targetOrOptions: any, maybeOptions: any?)
+	local Players = game:GetService("Players")
+	local followerRig: Model? = nil
+	local rawTarget: any = nil
+	local opts: { [string]: any } = {}
+
+	if typeof(followerOrTarget) == "Instance" and followerOrTarget:IsA("Model") and targetOrOptions ~= nil and typeof(targetOrOptions) ~= "table" then
+		followerRig = followerOrTarget
+		rawTarget = targetOrOptions
+		if type(maybeOptions) == "table" then
+			opts = maybeOptions
+		end
+	else
+		rawTarget = followerOrTarget
+		if type(targetOrOptions) == "table" then
+			opts = targetOrOptions
+		end
+		if opts.Follower and typeof(opts.Follower) == "Instance" and opts.Follower:IsA("Model") then
+			followerRig = opts.Follower
+		else
+			local lp = Players.LocalPlayer
+			assert(lp and lp.Character, "FollowCharacter requires a Follower rig or Players.LocalPlayer.Character")
+			followerRig = lp.Character
+		end
+	end
+
+	local vis = if opts.ShowPath ~= false
+		then DebugVisualizer.new({ Enabled = true, FolderName = "__APFollowDebug" })
+		else nil
+
+	local function buildIgnoreList(): { Instance }
+		local list: { Instance } = {}
+		if opts.IgnoreInstances then
+			for _, inst in ipairs(opts.IgnoreInstances) do
+				table.insert(list, inst)
+			end
+		end
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr.Character then
+				table.insert(list, plr.Character)
+			end
+		end
+		if followerRig then
+			table.insert(list, followerRig)
+		end
+		if vis and vis.Folder then
+			table.insert(list, vis.Folder)
+		end
+		return list
+	end
+
+	local graph = AdvancedPathfinding.CreateUniversalNavGraph({
+		CellSize = opts.CellSize or 4,
+		ChunkSize = opts.ChunkSize or 8,
+		MaxCachedChunks = opts.MaxCachedChunks or 80,
+		StreamVerticalPadding = opts.StreamVerticalPadding or 60,
+		IgnoreInstances = buildIgnoreList(),
+	})
+
+	local function refreshIgnore()
+		local ig = buildIgnoreList()
+		graph.RaycastParams.FilterDescendantsInstances = ig
+		graph.OverlapParams.FilterDescendantsInstances = ig
+	end
+
+	local charConns: { RBXScriptConnection } = {}
+	for _, plr in ipairs(Players:GetPlayers()) do
+		table.insert(charConns, plr.CharacterAdded:Connect(refreshIgnore))
+	end
+	table.insert(charConns, Players.PlayerAdded:Connect(function(plr)
+		table.insert(charConns, plr.CharacterAdded:Connect(refreshIgnore))
+	end))
+
+	local agent = PathAgent.new({
+		Rig = followerRig,
+		NavGraph = graph,
+		GoalReachRadius = opts.StopDistance or 4.5,
+		RepathDistance = opts.RepathDistance or 4.0,
+		StreamHorizon = opts.HorizonDistance or 128,
+		StreamCorridorWidth = opts.CorridorWidth or 32,
+	})
+
+	if vis then
+		agent.PathRecomputed:Connect(function(res)
+			vis:DrawPath(res, "FollowPath", Color3.fromRGB(56, 189, 248))
+		end)
+	end
+
+	local currentTarget = rawTarget
+	local function setTarget(newTarget: any)
+		currentTarget = newTarget
+		agent:FollowTarget(function()
+			return resolveFollowTarget(currentTarget)
+		end, {
+			Algorithm = opts.Algorithm or "AStar",
+			SmoothPath = opts.SmoothPath ~= false,
+			AllowPartialPath = true,
+		})
+		if opts.FaceTarget then
+			agent:SetFaceTarget(function()
+				return resolveFollowTarget(currentTarget)
+			end)
+		end
+	end
+
+	setTarget(rawTarget)
+
+	return {
+		Agent = agent,
+		Graph = graph,
+		Visualizer = vis,
+		SetTarget = setTarget,
+		SetFaceTarget = function(enabled: boolean)
+			if enabled then
+				agent:SetFaceTarget(function()
+					return resolveFollowTarget(currentTarget)
+				end)
+			else
+				agent:SetFaceTarget(nil)
+			end
+		end,
+		Pause = function()
+			agent:Pause()
+		end,
+		Resume = function()
+			agent:Resume()
+		end,
+		GetState = function()
+			return agent:GetState()
+		end,
+		Destroy = function()
+			for _, c in ipairs(charConns) do
+				c:Disconnect()
+			end
+			table.clear(charConns)
+			agent:Destroy()
+			if vis then
+				vis:Destroy()
+			end
+			graph:Destroy()
+		end,
+	}
 end
 
 function AdvancedPathfinding.CreateEmptyNavGraph(cellSize: number?, chunkSize: number?)

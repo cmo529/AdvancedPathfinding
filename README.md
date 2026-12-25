@@ -2,24 +2,30 @@
 
 Custom 3D pathfinding engine for Roblox Luau built from scratch (**zero `PathfindingService`**, **zero deprecated Roblox APIs**), featuring **Space-Time A\***, a predictive **Boss PvP `ThreatMap`**, lock-on strafing (`SetFaceTarget`), and a full interactive Boss PvP testbed.
 
-## Universal Whole-Map Streaming & `FollowCharacter` Loadstring
+## Universal Whole-Map Streaming & Standalone `loadstring`
 
-No fixed `BoundsMin`/`BoundsMax` needed—`NavGraph` can stream chunks on demand anywhere across the map with LRU caching (`MaxCachedChunks`) and seamless multi-horizon pursuit (`StreamHorizon`, automatic detour widening around obstacles/U-walls):
+No fixed `BoundsMin`/`BoundsMax` needed—`NavGraph` streams chunks on demand anywhere across the map with LRU caching (`MaxCachedChunks`) and seamless multi-horizon pursuit (`StreamHorizon`, automatic detour widening around obstacles/U-walls):
+
+### Standalone GUI (`scripts/FollowCharacter.luau`)
+
+Embeds the full `AdvancedPathfinding` engine plus an Obsidian Atelier UI with live character dropdown, **Face target** & **Show path** toggles, and whole-map streaming pursuit:
 
 ```lua
--- One-line loadstring (private repo URL or local readfile):
-local Follow = loadstring(game:HttpGet("https://raw.githubusercontent.com/cmo529/AdvancedPathfinding/main/dist/FollowCharacter.luau"))()
--- Or from local executor workspace:
--- local Follow = loadstring(readfile("dist/FollowCharacter.luau"))()
+loadstring(game:HttpGet("https://raw.githubusercontent.com/cmo529/AdvancedPathfinding/main/scripts/FollowCharacter.luau"))()
+```
 
--- Pursue any player (exact or partial Name/DisplayName), Player, Model, BasePart, or Vector3
-local handle = Follow("TargetPlayerName", {
+### Standalone Engine Library (`dist/AdvancedPathfinding.lua`)
+
+```lua
+local AP = loadstring(game:HttpGet("https://raw.githubusercontent.com/cmo529/AdvancedPathfinding/main/dist/AdvancedPathfinding.lua"))()
+
+-- Pursue any player (exact/partial Name or DisplayName), Player, Model, BasePart, or Vector3
+local handle = AP.FollowCharacter("TargetPlayerName", {
 	StopDistance = 4.5,
 	FaceTarget = false,
 	ShowPath = true,
 	HorizonDistance = 128,
 	CorridorWidth = 32,
-	-- Follower = customRigModel, -- optional; defaults to LocalPlayer.Character
 })
 
 handle.SetTarget("AnotherPlayer")
@@ -27,13 +33,12 @@ handle.SetFaceTarget(true)
 handle.Pause()
 handle.Resume()
 handle.Destroy()
-Follow.StopAll()
 ```
 
-Re-running the `loadstring` automatically cleans up previous active handles (`_G.__AP_FollowHandles`), and players' characters are ignored dynamically on join/respawn. Rebuild `dist/FollowCharacter.luau` anytime with:
+Rebuild both bundles anytime with:
 
 ```bash
-python scripts/BuildFollowBundle.py
+node scripts/build-bundle.mjs
 ```
 
 ## Core Engine (`src/ReplicatedStorage/AdvancedPathfinding`)

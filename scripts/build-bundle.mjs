@@ -61,6 +61,7 @@ function longStringLiteral(value) {
 }
 
 function rewriteModule(source, moduleId) {
+	source = source.replace(/^\s*--!(?:strict|nonstrict|native|optimize)\b[^\n]*\n?/gm, "");
 	source = source.replace(/^\s*local Root = script\.Parent\.Parent\s*$/gm, "");
 	source = source.replace(/\brequire\s*\(\s*Root((?:\.[A-Za-z_]\w*)+)\s*\)/g, (_, accessPath) => {
 		return `require("${accessPath.slice(1).replace(/\./g, "/")}")`;

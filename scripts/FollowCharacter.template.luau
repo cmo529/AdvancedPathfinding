@@ -61,6 +61,9 @@ local statusText = "Preparing navigation graph..."
 local livingCount = 0
 local graph = nil
 local agent = nil
+local visualizer = nil
+local faceTarget = false
+local showPath = true
 local attachedCharacter = nil
 local shuttingDown = false
 local refreshQueued = false
@@ -68,6 +71,18 @@ local healthConnections = {}
 local worldConnections = {}
 local excludedCharacters = {}
 local lastOptionsSignature = nil
+
+local function getDistanceText(model)
+	if not model or not attachedCharacter then
+		return ""
+	end
+	local a = attachedCharacter.PrimaryPart or attachedCharacter:FindFirstChild("HumanoidRootPart")
+	local b = model.PrimaryPart or model:FindFirstChild("HumanoidRootPart")
+	if a and b and a:IsA("BasePart") and b:IsA("BasePart") then
+		return string.format(" · %.0f st", (b.Position - a.Position).Magnitude)
+	end
+	return ""
+end
 
 local function renderStatus()
 	statusLabel:SetText(string.format("%s  |  %d living", statusText, livingCount))
@@ -94,14 +109,22 @@ local function updateGraphFilters()
 	if not graph then
 		return
 	end
-	graph.RaycastParams.FilterDescendantsInstances = excludedCharacters
-	graph.OverlapParams.FilterDescendantsInstances = excludedCharacters
+	local filters = table.clone(excludedCharacters)
+	if visualizer and visualizer.Folder then
+		table.insert(filters, visualizer.Folder)
+	end
+	graph.RaycastParams.FilterDescendantsInstances = filters
+	graph.OverlapParams.FilterDescendantsInstances = filters
 end
 
 local function stopFollowing(clearSelection, message)
 	following = false
 	if agent then
+		agent:SetFaceTarget(nil)
 		agent:Cancel()
+	end
+	if visualizer then
+		visualizer:Clear()
 	end
 	if clearSelection then
 		selectedCharacter = nil
@@ -122,11 +145,13 @@ local function beginFollowing()
 	end
 
 	following = true
-	statusText = "Following " .. (labelByCharacter[selectedCharacter] or selectedCharacter.Name)
+	statusText = "Following " .. (labelByCharacter[selectedCharacter] or selectedCharacter.Name) .. getDistanceText(selectedCharacter)
 	renderStatus()
+	agent:SetFaceTarget(if faceTarget then selectedCharacter else nil)
 	agent:FollowTarget(selectedCharacter, {
 		Algorithm = "AStar",
 		SmoothPath = true,
+		AllowPartialPath = true,
 	})
 end
 
@@ -249,11 +274,17 @@ local function attachCharacter(character)
 		NavGraph = graph,
 		Profile = AP.DefaultProfile({ Radius = 1.4 }),
 		MoveSpeed = humanoid.WalkSpeed,
+		GoalReachRadius = 4.5,
 		RepathDistance = 4,
+		StreamHorizon = 128,
+		StreamCorridorWidth = 32,
 	})
 	agent.PathRecomputed:Connect(function(pathResult)
+		if visualizer and showPath and (pathResult.Status == "Success" or pathResult.Status == "Partial") then
+			visualizer:DrawPath(pathResult, "FollowPath", Color3.fromRGB(83, 205, 182))
+		end
 		if following and selectedCharacter and (pathResult.Status == "Success" or pathResult.Status == "Partial") then
-			statusText = "Following " .. (labelByCharacter[selectedCharacter] or selectedCharacter.Name)
+			statusText = "Following " .. (labelByCharacter[selectedCharacter] or selectedCharacter.Name) .. getDistanceText(selectedCharacter)
 			renderStatus()
 		end
 	end)
@@ -262,7 +293,7 @@ local function attachCharacter(character)
 		renderStatus()
 	end)
 	agent.Stuck:Connect(function()
-		statusText = "Stuck; check map bounds and obstacles"
+		statusText = "Detouring around obstacle..."
 		renderStatus()
 	end)
 	if following and isLivingCharacter(selectedCharacter) then
@@ -321,6 +352,33 @@ section:Button({
 	end,
 })
 
+section:Toggle({
+	Title = "Face target",
+	Desc = "Keep your character oriented toward the target while pursuing.",
+	Default = faceTarget,
+	Callback = function(value)
+		faceTarget = value == true
+		if agent and following and isLivingCharacter(selectedCharacter) then
+			agent:SetFaceTarget(if faceTarget then selectedCharacter else nil)
+		end
+	end,
+})
+
+section:Toggle({
+	Title = "Show path",
+	Desc = "Draw the live streamed path and jump/drop arcs.",
+	Default = showPath,
+	Callback = function(value)
+		showPath = value == true
+		if visualizer then
+			visualizer:SetEnabled(showPath)
+			if not showPath then
+				visualizer:Clear()
+			end
+		end
+	end,
+})
+
 local function connect(connection)
 	table.insert(worldConnections, connection)
 end
@@ -364,48 +422,35 @@ Window:OnUnload(function()
 		agent:Destroy()
 		agent = nil
 	end
+	if visualizer then
+		visualizer:Destroy()
+		visualizer = nil
+	end
 	if graph then
 		graph:Destroy()
 		graph = nil
 	end
 end)
 
-refreshCharacters()
-statusText = "Baking navigation graph..."
-renderStatus()
-
-local graphConfig = {
+visualizer = AP.CreateVisualizer({
+	Enabled = showPath,
+	FolderName = "__APFollowDebug",
+})
+graph = AP.CreateUniversalNavGraph({
 	CellSize = 4,
+	ChunkSize = 8,
+	MaxCachedChunks = 80,
+	StreamVerticalPadding = 60,
 	AgentRadius = 1.4,
 	AgentHeight = 5,
 	StepHeight = 2.2,
 	IgnoreInstances = excludedCharacters,
-}
-if Workspace:FindFirstChild("BossArena") then
-	graphConfig.BoundsMin = Vector3.new(-70, -2, -158)
-	graphConfig.BoundsMax = Vector3.new(70, 9, -18)
-else
-	graphConfig.BoundsMin = Vector3.new(-64, -10, -64)
-	graphConfig.BoundsMax = Vector3.new(64, 40, 64)
-	Window:Notify(
-		"Using default map bounds",
-		"Set graph bounds in FollowCharacter.luau if your map extends beyond the default area.",
-		"Warning",
-		6
-	)
-end
-
-graph = AP.CreateNavGraph(graphConfig)
-graph.RaycastParams.FilterDescendantsInstances = excludedCharacters
-graph.OverlapParams.FilterDescendantsInstances = excludedCharacters
-graph:Bake(false)
-local graphStats = graph:GetStats()
-if graphStats.NodeCount == 0 then
-	error("The navigation graph has no walkable nodes. Check its bounds and the map's collidable floor.")
-end
+})
+refreshCharacters()
+updateGraphFilters()
 
 local initialCharacter = localPlayer.Character or localPlayer.CharacterAdded:Wait()
 attachCharacter(initialCharacter)
-statusText = string.format("Ready · %d nav nodes", graphStats.NodeCount)
+statusText = "Ready · Universal whole-map streaming"
 renderStatus()
-Window:Notify("Pathfinder ready", "Choose a living character, then select Follow.", "Success", 4)
+Window:Notify("Pathfinder ready", "Whole-map streaming active. Choose any living character, then select Follow.", "Success", 4)
